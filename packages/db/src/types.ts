@@ -305,6 +305,45 @@ export type Database = {
           },
         ]
       }
+      comment_bans: {
+        Row: {
+          banned_at: string
+          banned_by: string | null
+          reason: string
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          banned_at?: string
+          banned_by?: string | null
+          reason: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          banned_at?: string
+          banned_by?: string | null
+          reason?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "comment_bans_banned_by_fkey"
+            columns: ["banned_by"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "comment_bans_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: true
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       comment_block_patterns: {
         Row: {
           created_at: string
@@ -805,6 +844,68 @@ export type Database = {
           network?: unknown
         }
         Relationships: []
+      }
+      moderation_audit_log: {
+        Row: {
+          action: string
+          comment_id: string | null
+          created_at: string
+          id: string
+          operator_id: string | null
+          reason: string | null
+          report_id: string | null
+          target_user_id: string | null
+        }
+        Insert: {
+          action: string
+          comment_id?: string | null
+          created_at?: string
+          id?: string
+          operator_id?: string | null
+          reason?: string | null
+          report_id?: string | null
+          target_user_id?: string | null
+        }
+        Update: {
+          action?: string
+          comment_id?: string | null
+          created_at?: string
+          id?: string
+          operator_id?: string | null
+          reason?: string | null
+          report_id?: string | null
+          target_user_id?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "moderation_audit_log_comment_id_fkey"
+            columns: ["comment_id"]
+            isOneToOne: false
+            referencedRelation: "comments"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "moderation_audit_log_operator_id_fkey"
+            columns: ["operator_id"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "moderation_audit_log_report_id_fkey"
+            columns: ["report_id"]
+            isOneToOne: false
+            referencedRelation: "reports"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "moderation_audit_log_target_user_id_fkey"
+            columns: ["target_user_id"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       news_adapter_health: {
         Row: {
@@ -1828,6 +1929,23 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      admin_ban_from_commenting: {
+        Args: {
+          p_operator_id: string
+          p_user_id: string
+          p_reason: string
+          p_report_id?: string
+        }
+        Returns: Json
+      }
+      admin_dismiss_report: {
+        Args: { p_operator_id: string; p_report_id: string }
+        Returns: Json
+      }
+      admin_hide_comment: {
+        Args: { p_operator_id: string; p_comment_id: string; p_report_id?: string }
+        Returns: Json
+      }
       apply_ap_drafts: { Args: { p_drafts: Json }; Returns: Json }
       apply_local_boundary_sweep: {
         Args: { p_user_id: string; p_yesterday: string }
