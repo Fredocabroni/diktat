@@ -344,6 +344,33 @@ export type Database = {
           },
         ]
       }
+      comment_block_patterns: {
+        Row: {
+          created_at: string
+          enabled: boolean
+          id: string
+          pattern: string
+          reason_label: string
+          updated_at: string
+        }
+        Insert: {
+          created_at?: string
+          enabled?: boolean
+          id?: string
+          pattern: string
+          reason_label: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          enabled?: boolean
+          id?: string
+          pattern?: string
+          reason_label?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
       comment_likes: {
         Row: {
           comment_id: string
