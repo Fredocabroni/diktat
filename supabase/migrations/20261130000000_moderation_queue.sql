@@ -1,5 +1,10 @@
 -- Migration: moderation queue.
 --
+-- Up:   Add comment_bans, moderation_audit_log, _enforce_comment_ban()
+--       + comments_ban_guard BEFORE INSERT trigger on public.comments,
+--       and three service-role-only admin RPCs (admin_dismiss_report,
+--       admin_hide_comment, admin_ban_from_commenting).
+--
 -- Operator-only moderation surface. Self-contained — does NOT touch
 -- public.create_comment. A BEFORE INSERT trigger on public.comments
 -- enforces the ban check, so this migration applies cleanly on top of
@@ -44,11 +49,19 @@ create table public.comment_bans (
   -- Nullable so the operator row can be deleted without blocking the
   -- ban record. ON DELETE SET NULL would otherwise contradict NOT NULL.
   banned_by       uuid references public.users(id) on delete set null,
-  reason          text not null check (char_length(reason) between 1 and 500)
+  reason          text not null check (char_length(reason) between 1 and 500),
+  -- Mutable table: admin_ban_from_commenting's ON CONFLICT DO UPDATE
+  -- branch re-stamps banned_at/banned_by/reason, so stamp updated_at
+  -- via the shared trigger (same pattern as 20261126000000_comments).
+  updated_at      timestamptz not null default now()
 );
 
 create index comment_bans_banned_at_idx on public.comment_bans (banned_at desc);
 create index comment_bans_banned_by_idx on public.comment_bans (banned_by);
+
+create trigger comment_bans_set_updated_at
+  before update on public.comment_bans
+  for each row execute function public.set_updated_at();
 
 alter table public.comment_bans enable row level security;
 
