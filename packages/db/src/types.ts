@@ -957,6 +957,7 @@ export type Database = {
           id: string
           is_block_exhausted: boolean
           is_drop: boolean
+          lopsided_alert_sent_at: string | null
           primary_source_url: string | null
           published_at: string | null
           slug: string
@@ -977,6 +978,7 @@ export type Database = {
           id?: string
           is_block_exhausted?: boolean
           is_drop?: boolean
+          lopsided_alert_sent_at?: string | null
           primary_source_url?: string | null
           published_at?: string | null
           slug: string
@@ -997,6 +999,7 @@ export type Database = {
           id?: string
           is_block_exhausted?: boolean
           is_drop?: boolean
+          lopsided_alert_sent_at?: string | null
           primary_source_url?: string | null
           published_at?: string | null
           slug?: string
