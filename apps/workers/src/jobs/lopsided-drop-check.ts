@@ -26,10 +26,13 @@
 // handler stamps `lopsided_alert_sent_at=now()` and returns, so the
 // queue doesn't keep churning on the same Drops forever.
 
-import { scrubMessage } from '@diktat/shared/alerts';
+import { escapeHtml, scrubMessage } from '@diktat/shared/alerts';
+import { z } from 'zod';
 
 import { loadEnv } from '../env.js';
 import type { JobHandler } from './scheduler.js';
+
+const topicIdSchema = z.string().uuid();
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const FETCH_TIMEOUT_MS = 10_000;
@@ -59,9 +62,11 @@ interface TopicRow {
 
 export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
   const payload = (row.payload ?? {}) as LopsidedPayload;
-  if (!payload.topic_id) {
-    throw new Error('lopsided_drop_check: payload.topic_id is required');
+  const parsed = topicIdSchema.safeParse(payload.topic_id);
+  if (!parsed.success) {
+    throw new Error(`lopsided_drop_check: invalid payload.topic_id: ${String(payload.topic_id)}`);
   }
+  const topicId = parsed.data;
   const env = loadEnv();
 
   // Load the topic. If it's already alerted or unpublished, no-op.
@@ -70,7 +75,7 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
   const { data: topic, error: topicErr } = (await supabase
     .from('news_topics')
     .select('id, headline, drop_at, published_at, is_drop, lopsided_alert_sent_at')
-    .eq('id', payload.topic_id)
+    .eq('id', topicId)
     .maybeSingle()) as {
     data: TopicRow | null;
     error: { message?: string } | null;
@@ -81,24 +86,24 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
     );
   }
   if (!topic) {
-    deps.logger.info({ event: 'lopsided_drop_check.topic_missing', topic_id: payload.topic_id });
+    deps.logger.info({ event: 'lopsided_drop_check.topic_missing', topic_id: topicId });
     return;
   }
   if (!topic.published_at || !topic.is_drop) {
-    deps.logger.info({ event: 'lopsided_drop_check.unpublished', topic_id: payload.topic_id });
+    deps.logger.info({ event: 'lopsided_drop_check.unpublished', topic_id: topicId });
     return;
   }
   if (topic.lopsided_alert_sent_at !== null) {
     deps.logger.info({
       event: 'lopsided_drop_check.already_alerted',
-      topic_id: payload.topic_id,
+      topic_id: topicId,
     });
     return;
   }
 
   // Re-check the stance split under the handler's own observation.
   const { data: splitRows, error: splitErr } = (await supabase.rpc('topic_stance_split', {
-    p_topic_id: payload.topic_id,
+    p_topic_id: topicId,
   })) as { data: StanceSplitRow[] | StanceSplitRow | null; error: { message?: string } | null };
   if (splitErr) {
     throw new Error(
@@ -111,7 +116,7 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
   if (!split || split.early || split.total === null || split.total < MIN_LOCKED_VOTES) {
     deps.logger.info({
       event: 'lopsided_drop_check.below_threshold',
-      topic_id: payload.topic_id,
+      topic_id: topicId,
       total: split?.total ?? null,
     });
     return;
@@ -123,7 +128,7 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
   if (topShare < LOPSIDED_SIDE_THRESHOLD) {
     deps.logger.info({
       event: 'lopsided_drop_check.not_lopsided',
-      topic_id: payload.topic_id,
+      topic_id: topicId,
       agree,
       disagree,
       total,
@@ -149,9 +154,15 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
           day: '2-digit',
         }).format(new Date(topic.drop_at))
       : (payload.drop_date ?? '');
+    // HTML parse_mode: escape every interpolated value. Telegram
+    // rejects malformed HTML with a 4xx, which would throw below and
+    // (since the stamp only lands on success) keep the job re-queuing
+    // for 48h. winner / winnerCount / total / pct are server-derived
+    // and safe, but a news headline containing `<`, `>`, or `&` is
+    // routine; escape defensively.
     const text =
-      `📉 <b>Not much of a debate · ${dropDate}</b>\n\n` +
-      `${topic.headline}\n\n` +
+      `📉 <b>Not much of a debate · ${escapeHtml(dropDate)}</b>\n\n` +
+      `${escapeHtml(topic.headline)}\n\n` +
       `<b>${winner.toUpperCase()}</b> ${winnerCount} / ${total} (${pct}%)` +
       ` · locked split\n\n` +
       `<i>Consider a tougher question tomorrow.</i>`;
@@ -181,7 +192,7 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
   } else {
     deps.logger.info({
       event: 'lopsided_drop_check.telegram_disabled',
-      topic_id: payload.topic_id,
+      topic_id: topicId,
     });
   }
 
@@ -189,7 +200,7 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
   const { error: stampErr } = await supabase
     .from('news_topics')
     .update({ lopsided_alert_sent_at: new Date().toISOString() })
-    .eq('id', payload.topic_id)
+    .eq('id', topicId)
     .is('lopsided_alert_sent_at', null);
   if (stampErr) {
     throw new Error(`lopsided_drop_check: stamp failed: ${scrubMessage(stampErr.message ?? '')}`);
@@ -197,7 +208,7 @@ export const lopsidedDropCheckHandler: JobHandler = async (row, deps) => {
 
   deps.logger.info({
     event: 'lopsided_drop_check.alerted',
-    topic_id: payload.topic_id,
+    topic_id: topicId,
     total,
     agree,
     disagree,
