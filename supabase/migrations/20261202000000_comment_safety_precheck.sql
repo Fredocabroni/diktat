@@ -1,5 +1,8 @@
 -- Migration: comment_safety_precheck
 --
+-- Up:   Add comment_block_patterns table, _comment_body_blocked
+--       helper, and a body-safety pre-check inside create_comment.
+--
 -- Adds a small pre-write safety filter to public.create_comment:
 --
 --   1. New table public.comment_block_patterns — operator-seeded
@@ -38,12 +41,20 @@ create table public.comment_block_patterns (
   pattern         text not null,
   reason_label    text not null check (reason_label ~ '^[a-z][a-z_]{0,31}$'),
   enabled         boolean not null default true,
-  created_at      timestamptz not null default now()
+  created_at      timestamptz not null default now(),
+  -- Mutable table (operators flip `enabled`, edit `pattern`). Stamp
+  -- updated_at via the shared trigger — same pattern as
+  -- 20261126000000_comments.sql.
+  updated_at      timestamptz not null default now()
 );
 
 create index comment_block_patterns_enabled_idx
   on public.comment_block_patterns (enabled)
   where enabled is true;
+
+create trigger comment_block_patterns_set_updated_at
+  before update on public.comment_block_patterns
+  for each row execute function public.set_updated_at();
 
 -- RLS: deny by default. Writes via service_role only; the create_comment
 -- RPC reads patterns under its own SECURITY DEFINER context and does
