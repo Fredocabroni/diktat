@@ -1,4 +1,4 @@
--- Migration: signup_allow_us_territories
+-- Migration: signup_us_territories
 --
 -- Loosens the country gate in public.hook_before_user_created from
 -- "US only" to "US + the five permanently inhabited US territories":
@@ -12,9 +12,17 @@
 -- Rest of the hook body (email tombstone, identity tombstone, inner
 -- IP-parse exception, outer fail-open handler) is kept byte-for-byte
 -- from 20261124000000. Only the single country-match predicate
--- changes.
+-- changes, plus a local `c_allowed_countries` constant array that
+-- feeds it, plus the function COMMENT.
 --
--- Access posture + comment kept.
+-- Access posture + grants unchanged.
+--
+-- Renumber note: file was originally authored as
+-- 20261201000000_signup_allow_us_territories.sql. Prod's max migration
+-- is now 20261203000000 (#348 lopsided-drop note); the 12-01 prefix
+-- would be refused by `supabase db push` as out-of-order. Renamed to
+-- 20261205000000 (strictly after prod max) to let the deploy go through.
+-- The paired SQL test under supabase/tests/sql was renamed in step.
 --
 -- Down: restore the exact 20261124000000 body (single `v_country <> 'US'`).
 
@@ -66,7 +74,12 @@ begin
     end if;
   end if;
 
-  -- (b) Identity path.
+  -- (b) Identity path. Iterate event->'user'->'identities'[]. Shape at
+  -- pre-create is undocumented in the Supabase docs; when the array
+  -- is empty or missing this loop is a no-op, and the sweep-written
+  -- identity tombstone remains the line of defense on repeat-attempt
+  -- purges. This body is forward-compatible with Supabase populating
+  -- the array without a code change.
   for v_identity in
     select *
       from jsonb_array_elements(
@@ -101,10 +114,25 @@ begin
     end if;
   end loop;
 
-  -- (c) Country path. Allow US + 5 territories; reject anything else
-  -- that resolves to a non-null country code.
+  -- (c) Country path. Runs AFTER the tombstone checks so a tombstoned
+  -- principal is rejected first even when the country lookup would
+  -- also pass (US tombstoned signup → the email/identity reject with
+  -- its specific message, not the country message).
+  --
+  -- Edge/callback already enforces the US+territories allowlist on
+  -- `x-vercel-ip-country`; this hook is defense-in-depth against a
+  -- signup that reaches the auth API from a path that bypassed those
+  -- checks (e.g. a direct call from a non-browser client).
   v_ip_text := event -> 'metadata' ->> 'ip_address';
   if v_ip_text is not null and btrim(v_ip_text) <> '' then
+    -- Inner exception block scoped to the ::inet cast only. A
+    -- malformed string ("::", "garbage", "1.2.3", a CIDR with a
+    -- weird mask) raises invalid_text_representation; we catch it
+    -- here and treat as "no IP" → fall through to allow. Keeping
+    -- this handler inside its own BEGIN/END stops the outer
+    -- fail-open handler from firing on a payload-shape issue,
+    -- which would log a noisy warning for a condition we expect
+    -- to tolerate.
     begin
       v_ip := v_ip_text::inet;
     exception when others then
@@ -113,7 +141,11 @@ begin
 
     if v_ip is not null then
       v_country := public.geoip_country(v_ip);
+      -- NULL country = IP not covered by any GeoLite block → ALLOW.
+      -- Unknown is treated the same as "probably US" here; the edge
+      -- check is the stronger signal and already fired.
       if v_country is not null and v_country <> all(c_allowed_countries) then
+        -- Operator signal. Country code ONLY. No IP, no email.
         raise log 'hook_before_user_created: blocked non-US signup (country=%)',
           v_country;
         return jsonb_build_object(
@@ -129,6 +161,10 @@ begin
   return '{}'::jsonb;
 
 exception when others then
+  -- Fail-open guard. Covers: missing pepper (P0001 from
+  -- _age_block_hash), Vault outage, hash function dropped, bad
+  -- payload shape, anything else. Operators monitor the Postgres
+  -- warning stream for soft-fails.
   raise warning 'age_block hook soft-fail: % (sqlstate %)', SQLERRM, SQLSTATE;
   return '{}'::jsonb;
 end;

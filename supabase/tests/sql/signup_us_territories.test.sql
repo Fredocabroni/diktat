@@ -1,4 +1,4 @@
--- Behavioural tests for migration 20261201000000: signup_allow_us_territories.
+-- Behavioural tests for migration 20261205000000: signup_us_territories.
 --
 -- Extends the signup_us_gate coverage to prove the five permanently
 -- inhabited US territories (PR, GU, VI, AS, MP) are allowed through
@@ -20,7 +20,7 @@ delete from vault.secrets where name = 'age_block_pepper';
 select vault.create_secret(
   'test-pepper-' || repeat('t', 52),
   'age_block_pepper',
-  'test fixture — signup_allow_us_territories'
+  'test fixture — signup_us_territories'
 );
 
 -- One geoip row per territory in documentation / TEST-NET ranges.
@@ -97,4 +97,4 @@ $$;
 delete from vault.secrets where name = 'age_block_pepper';
 
 rollback;
-\echo 'ALL signup_allow_us_territories ASSERTIONS PASSED (T1-T6)'
+\echo 'ALL signup_us_territories ASSERTIONS PASSED (T1-T6)'
