@@ -71,9 +71,9 @@ describe('DROP_HEADLINE_REWRITE_SYSTEM_PROMPT — §11 real-people clause', () =
     );
   });
 
-  it('applies to headline, summary, AND fact-check claim', () => {
+  it('applies to headline, summary, the fact-check claim, AND the debate payload', () => {
     expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
-      /headline, summary, and the fact-check claim/,
+      /headline, summary, the fact-check claim, AND the §12–§14 debate payload/,
     );
   });
 
@@ -393,5 +393,73 @@ describe('buildDropHeadlineUserPrompt — M2 (URL re-serialization)', () => {
     });
     // No source_url block appears, rather than a block with garbage.
     expect(user).not.toMatch(/<source_url>/);
+  });
+});
+
+describe('DROP_HEADLINE_REWRITE_SYSTEM_PROMPT — §12-§15 question-first debate payload', () => {
+  it('includes a §12 DEBATE QUESTION clause with the 10-100 char cap, "?" terminator, and yes/no answerability', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/12\.\s+DEBATE QUESTION/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/10-100 characters/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/Ends with "\?"/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /answerable by exactly "agree" or "disagree"/i,
+    );
+  });
+
+  it('includes a §12 FAIRNESS rule forbidding an editorially-correct yes/no', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/FAIRNESS\./);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /Neither "agree" nor "disagree" may be the editorially-correct answer/,
+    );
+  });
+
+  it('includes a §13 DEBATE CONTEXT clause with the 10-160 char cap and NO ADVOCACY rule', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/13\.\s+DEBATE CONTEXT/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/10-160 characters/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/NO ADVOCACY/);
+  });
+
+  it('includes a §14 SHORT SIDES clause with the 20-word cap and ATTRIBUTION hard rule', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/14\.\s+SHORT SIDES/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/Each ≤20 words/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/ATTRIBUTION — THE HARD RULE/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /MUST name the real public holder of that position/,
+    );
+  });
+
+  it('includes a §14 NO FABRICATED QUOTES rule — quote marks only when verbatim in the fetched source', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/PARAPHRASE ONLY — NO FABRICATED QUOTES/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /Quotation marks are allowed ONLY when the exact quoted words appear VERBATIM/,
+    );
+  });
+
+  it('includes a §15 EMPTY-QUESTION PATH naming celebrity/entertainment and the walk-to-next-candidate contract', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/15\.\s+EMPTY-QUESTION PATH/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /celebrity, entertainment, sports, lifestyle, or human-interest/,
+    );
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/walks to the next eligible candidate/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/OVER-REJECTION BAR/);
+  });
+
+  it('requires an all-four-empty-together contract when the debate payload is skipped', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /ALL FOUR of debate_question \/ debate_context \/ debate_for_short \/ debate_against_short must be empty together/,
+    );
+  });
+
+  it('extends §11 to cover the §12-§14 debate payload (the Real People Clause gates the question + sides too)', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /§12–§14 debate payload[\s\S]*A guilt-framed claim string, a guilt-framed question, or a guilt-framed side is as impermissible/,
+    );
+  });
+
+  it('names source-grounding as the contract both sides must meet or the question returns empty', () => {
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(/SOURCE-GROUNDING/);
+    expect(DROP_HEADLINE_REWRITE_SYSTEM_PROMPT).toMatch(
+      /If the fetched source text does not establish BOTH sides with real holders/,
+    );
   });
 });

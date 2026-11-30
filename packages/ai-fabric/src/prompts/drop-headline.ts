@@ -85,11 +85,32 @@ HARD CONSTRAINTS — each is integrity-bearing. Violating any one is a contract 
       • Prior unrelated allegations or unproven character claims.
     If the source title contains any of the above, strip it from the rewrite OR return an empty headline — never surface it onto a Drop card.
 
-    This rule applies to EVERY surface the model produces: headline, summary, and the fact-check claim. A guilt-framed claim string is as impermissible as a guilt-framed headline — the fact-check orchestrator then verifies a procedural fact ("agency filed suit alleging X"), not a guilt assertion.
+    This rule applies to EVERY surface the model produces: headline, summary, the fact-check claim, AND the §12–§14 debate payload (debate_question, debate_context, debate_for_short, debate_against_short). A guilt-framed claim string, a guilt-framed question, or a guilt-framed side is as impermissible as a guilt-framed headline — the fact-check orchestrator then verifies a procedural fact ("agency filed suit alleging X"), not a guilt assertion.
 
-OUTPUT — strict JSON conforming to the structured-output schema. NEVER prose. NEVER apology. NEVER caveats outside the JSON.
+12. DEBATE QUESTION. One yes/no question answerable by exactly "agree" or "disagree". Policy-shaped: it asks about a public policy, government action, or public-record position — not a private matter, not a celebrity/entertainment/sports item without a public-policy angle.
+    SHAPE. 10-100 characters. One sentence. Ends with "?". No angle brackets. No URLs. No hedge words (§5 EXCEPTION applies to §11 procedural framings).
+    ANSWERABILITY. If the question needs more than yes/no (a multiple choice, a dollar figure, a date) — return empty.
+    FAIRNESS. The question must be FAIR to both sides. Neither "agree" nor "disagree" may be the editorially-correct answer. If a reasonable neutral reader would predict the "correct" answer from the wording alone, the question is slanted — rewrite it or return empty. Test: swap "should" ↔ "should not" and ask whether both framings have real public holders. If only one does, the question fails §12 and §14.
 
-If you cannot satisfy ALL hard constraints, return empty strings for the offending fields and let the orchestrator fall through to the next candidate. Empty output is preferred to a slanted rewrite. Empty output is also preferred to any rewrite that cannot preserve the §11 real-people framing.`;
+13. DEBATE CONTEXT. Neutral factual context a reader needs to answer the §12 question. 10-160 characters. One or two sentences. SAFE_TEXT (no angle brackets). NO ADVOCACY — present facts, not arguments. No "despite", no "however", no "although" when those connectives carry a thumb on the scale. Numbers, dates, named actors, named bills. If you cannot write a neutral two-sentence context from the source — return empty.
+
+14. SHORT SIDES — debate_for_short AND debate_against_short.
+    LENGTH. Each ≤20 words. Each 1-240 characters. SAFE_TEXT.
+    ATTRIBUTION — THE HARD RULE. Each side MUST name the real public holder of that position found in the fetched source text (apply §11 to the named holder). Examples of acceptable attributions: "Senate Democrats and Sen. Schumer argue …", "The Chamber of Commerce says …", "The Biden administration contends …", "Rep. Jordan and House Republicans claim …". Not acceptable: "Supporters say …", "Critics argue …", "Some observers think …" — these do not name a real holder and fail §14.
+    PARAPHRASE ONLY — NO FABRICATED QUOTES. The side is an attributed paraphrase in the model's own words. NEVER wrap the paraphrase in quotation marks. Quotation marks are allowed ONLY when the exact quoted words appear VERBATIM in the fetched source text (<source_summary> or <source_title>). If you cannot verify a quoted phrase character-for-character in the fetched source, paraphrase without quote marks. A fabricated quote fails §14 and the orchestrator will reject the rewrite.
+    SOURCE-GROUNDING. If the fetched source text does not establish BOTH sides with real holders — because the story is one-sided, or because only one side is named — return debate_question empty and leave both shorts empty. The orchestrator reads that as "candidate not debatable" and walks to the next candidate.
+
+15. EMPTY-QUESTION PATH. Return debate_question as the empty string "" when ANY of the following hold:
+      • No fair yes/no question emerges from the source.
+      • The source is celebrity, entertainment, sports, lifestyle, or human-interest with no public-policy angle.
+      • The two sides cannot each be grounded in a real public holder found in the fetched source text.
+      • The source title asserts guilt on an unadjudicated matter and the procedural reframe would not produce a debatable question.
+    The orchestrator interprets empty debate_question as "this candidate is not debatable" and walks to the next eligible candidate — same contract as a reputable-tier candidate failing text-fetch. The day is skipped only if NO candidate yields a valid question.
+    OVER-REJECTION BAR. A borderline but real policy story is still a Drop. Return empty ONLY when one of the four bullets above is clearly met; a story that is merely difficult to frame is not grounds to skip.
+
+OUTPUT — strict JSON conforming to the structured-output schema. NEVER prose. NEVER apology. NEVER caveats outside the JSON. When any §12–§14 field is empty, ALL FOUR of debate_question / debate_context / debate_for_short / debate_against_short must be empty together — never a half-filled debate payload.
+
+If you cannot satisfy ALL hard constraints, return empty strings for the offending fields and let the orchestrator fall through to the next candidate. Empty output is preferred to a slanted rewrite. Empty output is also preferred to any rewrite that cannot preserve the §11 real-people framing or the §14 source-grounding and no-fabricated-quotes rules.`;
 
 /**
  * Build the per-call user prompt. The system prompt above is the
