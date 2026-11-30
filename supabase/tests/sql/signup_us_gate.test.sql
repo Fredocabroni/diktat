@@ -87,7 +87,7 @@ begin
       v_out -> 'error' ->> 'http_code';
   end if;
   if (v_out -> 'error' ->> 'message')
-     <> 'Diktat is only available in the US right now.' then
+     <> 'Diktat is only available in the US and its territories right now.' then
     raise exception 'U2: expected country-gate message, got %',
       v_out -> 'error' ->> 'message';
   end if;
