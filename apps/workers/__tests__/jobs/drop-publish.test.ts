@@ -664,15 +664,42 @@ const EMPTY_EXPLAINER = {
   posture: 'single_sided' as const,
 };
 
+/** Default debate payload spread onto every rewrite-task invoke mock
+ *  so existing tests continue to publish (the §12-§14 debate gate
+ *  expects all four fields present). Tests exercising the gate itself
+ *  override these explicitly. Attribution clauses name real holders
+ *  (Sen. Schumer / Sen. McConnell) and the shorts contain no quotation
+ *  marks — satisfying §14's attribution and no-fabricated-quotes
+ *  contract against any candidate.source_title. */
+interface DebateFields {
+  debate_question: string;
+  debate_context: string;
+  debate_for_short: string;
+  debate_against_short: string;
+}
+const VALID_DEBATE_FIELDS: DebateFields = {
+  debate_question: 'Should Congress pass HR-1234?',
+  debate_context: 'HR-1234 passed the Senate 52-48 on Tuesday; it heads to the House this week.',
+  debate_for_short:
+    'Senate Democrats and Sen. Schumer argue the bill fixes core infrastructure gaps.',
+  debate_against_short:
+    'Senate Republicans and Sen. McConnell oppose it as unfunded federal overreach.',
+};
+
 /** Build a fake fabric invoke that routes by `task`. Default A4 output
  *  is empty (handler → null fact_explainer); override with
- *  `explainer` when a test wants to exercise the happy path. */
+ *  `explainer` when a test wants to exercise the happy path. Rewrite
+ *  output is merged with VALID_DEBATE_FIELDS so pre-debate-gate tests
+ *  continue to pass; overrides on debate_* fields come through verbatim. */
 function fakeInvoke(
-  rewriteOutput: { headline: string; summary: string; claim: string },
+  rewriteOutput: { headline: string; summary: string; claim: string } & Partial<DebateFields>,
   explainerOutput: typeof EMPTY_EXPLAINER = EMPTY_EXPLAINER,
 ): typeof fabricInvoke {
   return (async (req: { task: string }) => {
-    const output = req.task === 'topic_fact_explainer' ? explainerOutput : rewriteOutput;
+    const output =
+      req.task === 'topic_fact_explainer'
+        ? explainerOutput
+        : { ...VALID_DEBATE_FIELDS, ...rewriteOutput };
     return {
       output,
       provider: 'anthropic' as const,
@@ -1001,6 +1028,7 @@ describe('dropPublishHandler — A4 fact explainer', () => {
           headline: 'senate confirms smith 52-48',
           summary: 'Senate confirmed Smith 52-48.',
           claim: 'The Senate confirmed Smith by a vote of 52-48.',
+          ...VALID_DEBATE_FIELDS,
         },
         provider: 'anthropic' as const,
         model: 'claude-sonnet-4-6',
@@ -1116,7 +1144,7 @@ describe('dropPublishHandler — A4 fact explainer', () => {
       callNo += 1;
       if (req.task === 'topic_fact_explainer') throw new Error('[anthropic] credit cap');
       return {
-        output: { headline: 'rewritten', summary: 's', claim: '' },
+        output: { headline: 'rewritten', summary: 's', claim: '', ...VALID_DEBATE_FIELDS },
         provider: 'anthropic' as const,
         model: 'claude-sonnet-4-6',
         task: req.task as 'drop_headline_rewrite',
@@ -1654,7 +1682,7 @@ describe('dropPublishHandler — PR C: S3 enforcement + reputable text wiring', 
     expect(state.newsTopicInserts[0]!.primary_source_url).toBe('https://www.sec.gov/pr/fallback');
     expect(state.stampCalls).toEqual([]); // primary → no stamp
     const skipLog = logger.calls.find(
-      (c) => c.obj.event === 'drop_publish.reputable_candidate_text_unavailable',
+      (c) => c.obj.event === 'drop_publish.candidate_skip' && c.obj.reason === 'text_fetch_failed',
     );
     expect(skipLog).toBeDefined();
     expect(skipLog?.obj.candidateId).toBe('rep-fail');
@@ -1866,7 +1894,7 @@ describe('dropPublishHandler — HEAT_ENABLED operator-pick path', () => {
       alerter: alerter as unknown as Parameters<typeof dropPublishHandler>[1]['alerter'],
     });
 
-    expect(alertCalls.some((a) => a.title === 'drop_publish operator pick failed sourcing')).toBe(
+    expect(alertCalls.some((a) => a.title === "drop_publish operator pick isn't debatable")).toBe(
       true,
     );
     // Heat #1 is candidate 'a' (heat_score 99). It gets the Drop.
@@ -1966,5 +1994,571 @@ describe("dropPublishHandler — HEAT_ENABLED=false keeps today's behavior", () 
     expect(state.newsTopicInserts[0]!.dedup_cluster_id).toBe('A');
     // No pick_source RPC call under HEAT_ENABLED=false.
     expect(state.pickSourceCalls ?? []).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// §12-§15 question-first debate gate (unit + handler)
+// ---------------------------------------------------------------------------
+
+describe('drop-publish — §12-§15 debate gate: schema + helpers', () => {
+  const {
+    dropHeadlineRewriteSafeParse,
+    countWords,
+    truncateToWords,
+    allQuotesVerbatim,
+    isDebatePayloadPartial,
+    normalizeQuoteChars,
+    MAX_SHORT_WORDS,
+    humanCandidateSkipReason,
+  } = __testing;
+
+  const BASE_OK = {
+    headline: 'senate confirms smith 52-48',
+    summary: 'Senate confirmed Smith 52-48 Tuesday.',
+    claim: 'Senate confirmed Smith 52-48.',
+    ...{
+      debate_question: 'Should Smith be confirmed?',
+      debate_context: 'Senate confirmed Smith 52-48 Tuesday; the vote fell on party lines.',
+      debate_for_short:
+        'Senate Democrats and Sen. Schumer argue Smith is qualified and should be confirmed.',
+      debate_against_short:
+        'Senate Republicans and Sen. McConnell oppose the nomination over sentencing record.',
+    },
+  };
+
+  it('schema accepts a full valid rewrite', () => {
+    const r = dropHeadlineRewriteSafeParse(BASE_OK);
+    expect(r.success).toBe(true);
+  });
+
+  it('schema accepts debate_question="" (empty-gate signal)', () => {
+    const r = dropHeadlineRewriteSafeParse({ ...BASE_OK, debate_question: '' });
+    expect(r.success).toBe(true);
+  });
+
+  it('schema rejects debate_question of length 5 (below 10 min)', () => {
+    const r = dropHeadlineRewriteSafeParse({ ...BASE_OK, debate_question: 'Hi?' });
+    expect(r.success).toBe(false);
+  });
+
+  it('schema rejects debate_question not ending in "?"', () => {
+    const r = dropHeadlineRewriteSafeParse({
+      ...BASE_OK,
+      debate_question: 'Should Smith be confirmed',
+    });
+    expect(r.success).toBe(false);
+  });
+
+  it('schema rejects debate_question > 100 chars', () => {
+    const r = dropHeadlineRewriteSafeParse({
+      ...BASE_OK,
+      debate_question: 'Should ' + 'the Senate pass this bill '.repeat(5) + '?',
+    });
+    expect(r.success).toBe(false);
+  });
+
+  it('schema rejects debate_context > 160 chars', () => {
+    const r = dropHeadlineRewriteSafeParse({
+      ...BASE_OK,
+      debate_context: 'x'.repeat(161),
+    });
+    expect(r.success).toBe(false);
+  });
+
+  it('schema rejects angle brackets in any debate field', () => {
+    for (const field of [
+      'debate_question',
+      'debate_context',
+      'debate_for_short',
+      'debate_against_short',
+    ] as const) {
+      const r = dropHeadlineRewriteSafeParse({ ...BASE_OK, [field]: 'bad <script>' });
+      expect(r.success).toBe(false);
+    }
+  });
+
+  it('countWords handles empty, single, multi-space, and leading/trailing whitespace', () => {
+    expect(countWords('')).toBe(0);
+    expect(countWords('   ')).toBe(0);
+    expect(countWords('one')).toBe(1);
+    expect(countWords('one  two')).toBe(2);
+    expect(countWords('  one two three  ')).toBe(3);
+  });
+
+  it('truncateToWords clips at the word boundary', () => {
+    expect(truncateToWords('one two three four five', 3)).toBe('one two three');
+    expect(truncateToWords('one two three', 10)).toBe('one two three');
+  });
+
+  it('MAX_SHORT_WORDS is 20 per the §14 spec', () => {
+    expect(MAX_SHORT_WORDS).toBe(20);
+  });
+
+  it('allQuotesVerbatim passes when quoted fragment appears verbatim in the source', () => {
+    const src = 'Sen. Schumer said the bill is "absolutely vital for jobs" on Tuesday.';
+    const short = 'Schumer called it "absolutely vital for jobs".';
+    expect(allQuotesVerbatim(short, src)).toBe(true);
+  });
+
+  it('allQuotesVerbatim rejects a fabricated quote not in the source', () => {
+    const src = 'Sen. Schumer said the bill is a good idea.';
+    const short = 'Schumer called it "a disaster for workers".';
+    expect(allQuotesVerbatim(short, src)).toBe(false);
+  });
+
+  it('allQuotesVerbatim normalizes smart quotes to ASCII before comparing', () => {
+    const src = 'Schumer said "critical for jobs" on Tuesday.';
+    const short = 'Schumer called it “critical for jobs” Tuesday.';
+    expect(allQuotesVerbatim(short, src)).toBe(true);
+  });
+
+  it('allQuotesVerbatim ignores <3-char quoted fragments (stylistic letters)', () => {
+    const src = 'The bill passed on a 52-48 vote.';
+    const short = "Senate Democrats and Sen. Schumer argue it's a core investment.";
+    expect(allQuotesVerbatim(short, src)).toBe(true);
+  });
+
+  it('isDebatePayloadPartial: false when all four present', () => {
+    expect(isDebatePayloadPartial(BASE_OK)).toBe(false);
+  });
+
+  it('isDebatePayloadPartial: false when debate_question is empty (all-four-empty contract)', () => {
+    expect(isDebatePayloadPartial({ ...BASE_OK, debate_question: '', debate_context: '' })).toBe(
+      false,
+    );
+  });
+
+  it('isDebatePayloadPartial: true when debate_question present but a short is empty', () => {
+    expect(isDebatePayloadPartial({ ...BASE_OK, debate_against_short: '' })).toBe(true);
+  });
+
+  it('isDebatePayloadPartial: true when debate_question present but context is empty', () => {
+    expect(isDebatePayloadPartial({ ...BASE_OK, debate_context: '' })).toBe(true);
+  });
+
+  it('humanCandidateSkipReason has copy for every CandidateSkipReason', () => {
+    for (const reason of [
+      'no_global_event_id',
+      'text_fetch_failed',
+      'rewrite_failed',
+      'no_fair_question',
+      'partial_debate_payload',
+      'fabricated_quotes',
+    ] as const) {
+      const text = humanCandidateSkipReason(reason);
+      expect(typeof text).toBe('string');
+      expect(text.length).toBeGreaterThan(5);
+    }
+  });
+
+  it('normalizeQuoteChars folds U+201C / U+201D / U+2018 / U+2019 to ASCII', () => {
+    expect(normalizeQuoteChars('“hi”')).toBe('"hi"');
+    expect(normalizeQuoteChars('‘hi’')).toBe("'hi'");
+  });
+});
+
+describe('dropPublishHandler — §12-§15 debate gate: walker fall-through', () => {
+  beforeEach(() => {
+    vi.stubEnv('HEAT_ENABLED', 'true');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function makeDebateRewrite(partial: Partial<DebateFields>) {
+    return {
+      headline: 'senate passes hr-1234 52-48',
+      summary: 'Senate passed HR-1234 52-48 Tuesday.',
+      claim: 'Senate passed HR-1234 52-48.',
+      ...VALID_DEBATE_FIELDS,
+      ...partial,
+    };
+  }
+
+  /** Invoke mock that returns a different rewrite per candidate id,
+   *  read from candidate.source_title (the fake harness carries it
+   *  through to the user prompt verbatim). Explainer always empty. */
+  function perTitleInvoke(
+    byTitle: Record<string, ReturnType<typeof makeDebateRewrite>>,
+  ): typeof fabricInvoke {
+    return (async (req: { task: string; user: string }) => {
+      if (req.task === 'topic_fact_explainer') {
+        return {
+          output: EMPTY_EXPLAINER,
+          provider: 'anthropic' as const,
+          model: 'claude-sonnet-4-6',
+          task: req.task,
+          usd: 0,
+          latencyMs: 1,
+          routeDecision: {
+            primary: 'anthropic' as const,
+            model: 'claude-sonnet-4-6',
+            fallbacks: [],
+          },
+        };
+      }
+      const match = Object.keys(byTitle).find((title) => req.user.includes(title));
+      const output = match ? byTitle[match]! : makeDebateRewrite({ debate_question: '' });
+      return {
+        output,
+        provider: 'anthropic' as const,
+        model: 'claude-sonnet-4-6',
+        task: req.task,
+        usd: 0.002,
+        latencyMs: 100,
+        routeDecision: { primary: 'anthropic' as const, model: 'claude-sonnet-4-6', fallbacks: [] },
+      };
+    }) as unknown as typeof fabricInvoke;
+  }
+
+  it('empty debate_question on top candidate: walker falls through to next, question_skip logged, next candidate publishes', async () => {
+    const state: FakeState = {
+      candidates: [
+        cand({
+          id: 'a',
+          dedup_cluster_id: 'A',
+          rank_score: 5.0,
+          source_title: 'Celebrity wedding of the decade',
+        }),
+        cand({
+          id: 'b',
+          dedup_cluster_id: 'B',
+          rank_score: 3.0,
+          source_title: 'Senate passes HR-1234 52-48',
+        }),
+      ],
+      recentDrops: [],
+      newsTopicInserts: [],
+      candidateUpdates: [],
+      payloadUpdates: [],
+      insertError: null,
+      nextNewsTopicId: 'nt-1',
+      factCheckClaimUpserts: [],
+      factCheckClaims: [],
+      factCheckJobInserts: [],
+      factCheckJobInsertError: null,
+      nextFactCheckClaimId: 'fc-1',
+    };
+    const supabase = buildSupabase(state);
+    const logger = buildLogger();
+    const invoke = perTitleInvoke({
+      'Celebrity wedding of the decade': makeDebateRewrite({
+        debate_question: '',
+        debate_context: '',
+        debate_for_short: '',
+        debate_against_short: '',
+      }),
+      'Senate passes HR-1234 52-48': makeDebateRewrite({}),
+    });
+    await dropPublishHandler(row(), { supabase, logger, invoke });
+
+    expect(state.newsTopicInserts).toHaveLength(1);
+    expect(state.newsTopicInserts[0]!.dedup_cluster_id).toBe('B');
+    expect(state.newsTopicInserts[0]!.debate_question).toBe(VALID_DEBATE_FIELDS.debate_question);
+    const questionSkip = logger.calls.find(
+      (c) => c.obj.event === 'drop_publish.question_skip' && c.obj.reason === 'no_fair_question',
+    );
+    expect(questionSkip).toBeDefined();
+    expect(questionSkip?.obj.candidateId).toBe('a');
+  });
+
+  it('every candidate returns empty question: no insert, no_candidates stamped, day skipped', async () => {
+    const state: FakeState = {
+      candidates: [
+        cand({ id: 'a', dedup_cluster_id: 'A', rank_score: 5.0, source_title: 'Pop concert tour' }),
+        cand({ id: 'b', dedup_cluster_id: 'B', rank_score: 3.0, source_title: 'Sports draft' }),
+      ],
+      recentDrops: [],
+      newsTopicInserts: [],
+      candidateUpdates: [],
+      payloadUpdates: [],
+      insertError: null,
+      nextNewsTopicId: 'nt-1',
+      factCheckClaimUpserts: [],
+      factCheckClaims: [],
+      factCheckJobInserts: [],
+      factCheckJobInsertError: null,
+      nextFactCheckClaimId: 'fc-1',
+    };
+    const supabase = buildSupabase(state);
+    const logger = buildLogger();
+    const emptyEverywhere = makeDebateRewrite({
+      debate_question: '',
+      debate_context: '',
+      debate_for_short: '',
+      debate_against_short: '',
+    });
+    const invoke = perTitleInvoke({
+      'Pop concert tour': emptyEverywhere,
+      'Sports draft': emptyEverywhere,
+    });
+    await dropPublishHandler(row(), { supabase, logger, invoke });
+
+    expect(state.newsTopicInserts).toEqual([]);
+    const noCands = state.payloadUpdates.find(
+      (p) => (p.patch.payload as Record<string, unknown> | undefined)?.no_candidates === true,
+    );
+    expect(noCands).toBeDefined();
+    const skipLogs = logger.calls.filter((c) => c.obj.event === 'drop_publish.question_skip');
+    expect(skipLogs.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('fabricated quote on first attempt, still fabricated on retry: candidate rejected', async () => {
+    const state: FakeState = {
+      candidates: [
+        cand({
+          id: 'a',
+          dedup_cluster_id: 'A',
+          rank_score: 5.0,
+          source_title: 'Senate passes HR-1234 52-48',
+          summary: 'Clean vote on infrastructure.',
+        }),
+        cand({
+          id: 'b',
+          dedup_cluster_id: 'B',
+          rank_score: 3.0,
+          source_title: 'EPA finalizes clean air rule',
+          summary: null,
+        }),
+      ],
+      recentDrops: [],
+      newsTopicInserts: [],
+      candidateUpdates: [],
+      payloadUpdates: [],
+      insertError: null,
+      nextNewsTopicId: 'nt-1',
+      factCheckClaimUpserts: [],
+      factCheckClaims: [],
+      factCheckJobInserts: [],
+      factCheckJobInsertError: null,
+      nextFactCheckClaimId: 'fc-1',
+    };
+    const supabase = buildSupabase(state);
+    const logger = buildLogger();
+    const fabricated = makeDebateRewrite({
+      debate_for_short: 'Senate Democrats and Sen. Schumer said "a historic win for workers".',
+      debate_against_short:
+        'Senate Republicans and Sen. McConnell oppose the bill as a blank check.',
+    });
+    const invoke = perTitleInvoke({
+      'Senate passes HR-1234 52-48': fabricated,
+      'EPA finalizes clean air rule': makeDebateRewrite({}),
+    });
+    await dropPublishHandler(row(), { supabase, logger, invoke });
+
+    expect(state.newsTopicInserts).toHaveLength(1);
+    expect(state.newsTopicInserts[0]!.dedup_cluster_id).toBe('B');
+    const skipLog = logger.calls.find(
+      (c) => c.obj.event === 'drop_publish.candidate_skip' && c.obj.reason === 'fabricated_quotes',
+    );
+    expect(skipLog).toBeDefined();
+  });
+
+  it('over-20-word short on first attempt, under on retry: no truncate needed, retry value used', async () => {
+    const state: FakeState = {
+      candidates: [
+        cand({
+          id: 'a',
+          dedup_cluster_id: 'A',
+          rank_score: 5.0,
+          source_title: 'Senate passes HR-1234 52-48',
+          summary: 'Vote on infrastructure.',
+        }),
+      ],
+      recentDrops: [],
+      newsTopicInserts: [],
+      candidateUpdates: [],
+      payloadUpdates: [],
+      insertError: null,
+      nextNewsTopicId: 'nt-1',
+      factCheckClaimUpserts: [],
+      factCheckClaims: [],
+      factCheckJobInserts: [],
+      factCheckJobInsertError: null,
+      nextFactCheckClaimId: 'fc-1',
+    };
+    const supabase = buildSupabase(state);
+    const logger = buildLogger();
+    let call = 0;
+    const invoke = (async (req: { task: string }) => {
+      if (req.task === 'topic_fact_explainer') {
+        return {
+          output: EMPTY_EXPLAINER,
+          provider: 'anthropic' as const,
+          model: 'claude-sonnet-4-6',
+          task: req.task,
+          usd: 0,
+          latencyMs: 1,
+          routeDecision: {
+            primary: 'anthropic' as const,
+            model: 'claude-sonnet-4-6',
+            fallbacks: [],
+          },
+        };
+      }
+      call += 1;
+      const over = call === 1;
+      return {
+        output: makeDebateRewrite({
+          debate_for_short: over
+            ? 'Senate Democrats and Sen. Schumer argue this historic bill delivers overdue federal investment in roads bridges transit housing water and broadband nationwide.'
+            : 'Senate Democrats and Sen. Schumer argue the bill fixes core infrastructure gaps.',
+        }),
+        provider: 'anthropic' as const,
+        model: 'claude-sonnet-4-6',
+        task: req.task,
+        usd: 0.002,
+        latencyMs: 100,
+        routeDecision: { primary: 'anthropic' as const, model: 'claude-sonnet-4-6', fallbacks: [] },
+      };
+    }) as unknown as typeof fabricInvoke;
+
+    await dropPublishHandler(row(), { supabase, logger, invoke });
+    expect(call).toBe(2);
+    const stored = state.newsTopicInserts[0]!.debate_for_short as string;
+    expect(stored.split(/\s+/).length).toBeLessThanOrEqual(20);
+    expect(stored).toContain('Sen. Schumer');
+  });
+
+  it('over-20-word short on BOTH attempts: truncated at word boundary', async () => {
+    const state: FakeState = {
+      candidates: [
+        cand({
+          id: 'a',
+          dedup_cluster_id: 'A',
+          rank_score: 5.0,
+          source_title: 'EPA finalizes clean air rule',
+          summary: null,
+        }),
+      ],
+      recentDrops: [],
+      newsTopicInserts: [],
+      candidateUpdates: [],
+      payloadUpdates: [],
+      insertError: null,
+      nextNewsTopicId: 'nt-1',
+      factCheckClaimUpserts: [],
+      factCheckClaims: [],
+      factCheckJobInserts: [],
+      factCheckJobInsertError: null,
+      nextFactCheckClaimId: 'fc-1',
+    };
+    const supabase = buildSupabase(state);
+    const logger = buildLogger();
+    const stillOver = makeDebateRewrite({
+      debate_for_short:
+        'Senate Democrats and Sen. Schumer argue this historic bill delivers overdue federal investment in roads bridges transit housing water and broadband nationwide.',
+    });
+    const invoke = perTitleInvoke({ 'EPA finalizes clean air rule': stillOver });
+    await dropPublishHandler(row(), { supabase, logger, invoke });
+    const stored = state.newsTopicInserts[0]!.debate_for_short as string;
+    const words = stored.split(/\s+/);
+    expect(words.length).toBe(20);
+    // First 20 words of the model output, boundary-clipped.
+    expect(words[0]).toBe('Senate');
+    expect(words[words.length - 1]).toBe('and');
+  });
+
+  it('operator pick with empty debate_question: Telegram alert body carries the reason, falls through to heat', async () => {
+    const todayISO = etYMD(new Date());
+    const state = baseOperatorState({
+      candidates: [
+        cand({
+          id: 'op',
+          dedup_cluster_id: 'OP',
+          rank_score: 2.0,
+          source_title: 'Celebrity wedding of the decade',
+        }),
+        cand({
+          id: 'heat1',
+          dedup_cluster_id: 'HEAT',
+          rank_score: 1.0,
+          source_title: 'Senate passes HR-1234 52-48',
+        }),
+      ],
+      heatScoreById: { heat1: 99.0, op: 1.0 },
+      shadowRow: {
+        drop_date: todayISO,
+        operator_pick_candidate_id: 'op',
+        operator_picked_at: new Date().toISOString(),
+        operator_notes: 'telegram: top5_candidate',
+        operator_skipped: false,
+      },
+    });
+    const supabase = buildSupabase(state);
+    const logger = buildLogger();
+    const alertCalls: Array<{ title: string; detail: string }> = [];
+    const alerter = {
+      enabled: true,
+      alert: async (_sev: string, title: string, detail: string) => {
+        alertCalls.push({ title, detail });
+      },
+    };
+    const invoke = perTitleInvoke({
+      'Celebrity wedding of the decade': makeDebateRewrite({
+        debate_question: '',
+        debate_context: '',
+        debate_for_short: '',
+        debate_against_short: '',
+      }),
+      'Senate passes HR-1234 52-48': makeDebateRewrite({}),
+    });
+
+    await dropPublishHandler(row(), {
+      supabase,
+      logger,
+      invoke,
+      alerter: alerter as unknown as Parameters<typeof dropPublishHandler>[1]['alerter'],
+    });
+
+    const notDebatable = alertCalls.find(
+      (a) => a.title === "drop_publish operator pick isn't debatable",
+    );
+    expect(notDebatable).toBeDefined();
+    expect(notDebatable!.detail).toMatch(/no_fair_question/);
+    expect(notDebatable!.detail).toMatch(/no fair yes\/no question/);
+    // Heat #1 publishes.
+    expect(state.newsTopicInserts).toHaveLength(1);
+    expect(state.newsTopicInserts[0]!.dedup_cluster_id).toBe('HEAT');
+    expect(state.pickSourceCalls).toEqual([{ p_drop_date: todayISO, p_pick_source: 'heat' }]);
+  });
+
+  it('operator pick with a valid question: operator path publishes with all 4 debate columns', async () => {
+    const todayISO = etYMD(new Date());
+    const state = baseOperatorState({
+      candidates: [
+        cand({
+          id: 'op',
+          dedup_cluster_id: 'OP',
+          rank_score: 1.0,
+          source_title: 'Senate passes HR-1234 52-48',
+        }),
+      ],
+      heatScoreById: { op: 1.0 },
+      shadowRow: {
+        drop_date: todayISO,
+        operator_pick_candidate_id: 'op',
+        operator_picked_at: new Date().toISOString(),
+        operator_notes: 'telegram: top5_candidate',
+        operator_skipped: false,
+      },
+    });
+    const supabase = buildSupabase(state);
+    const logger = buildLogger();
+    const invoke = perTitleInvoke({
+      'Senate passes HR-1234 52-48': makeDebateRewrite({}),
+    });
+
+    await dropPublishHandler(row(), { supabase, logger, invoke });
+
+    expect(state.newsTopicInserts).toHaveLength(1);
+    const insert = state.newsTopicInserts[0]!;
+    expect(insert.dedup_cluster_id).toBe('OP');
+    expect(insert.debate_question).toBe(VALID_DEBATE_FIELDS.debate_question);
+    expect(insert.debate_context).toBe(VALID_DEBATE_FIELDS.debate_context);
+    expect(insert.debate_for_short).toBe(VALID_DEBATE_FIELDS.debate_for_short);
+    expect(insert.debate_against_short).toBe(VALID_DEBATE_FIELDS.debate_against_short);
+    expect(state.pickSourceCalls).toEqual([{ p_drop_date: todayISO, p_pick_source: 'operator' }]);
   });
 });

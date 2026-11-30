@@ -149,8 +149,87 @@ const DropHeadlineRewriteSchema = z.object({
     .max(400, 'Summary exceeds 400 chars.')
     .regex(SAFE_TEXT_RE, 'Summary may not contain angle brackets.'),
   claim: z.string().max(500, 'Claim exceeds 500 chars.'),
+  // §12-§15 debate payload. Every field is empty-string OR a shape-valid
+  // non-empty value; the "all four empty together" contract lives at the
+  // worker layer (`isDebatePayloadPartial`), not in Zod — it's a cross-
+  // field rule the per-field refines cannot express.
+  debate_question: z
+    .string()
+    .max(100, 'debate_question exceeds 100 chars.')
+    .regex(SAFE_TEXT_RE, 'debate_question may not contain angle brackets.')
+    .refine((s) => s === '' || (s.length >= 10 && s.endsWith('?')), {
+      message: 'debate_question must be empty or 10-100 chars ending with "?"',
+    }),
+  debate_context: z
+    .string()
+    .max(160, 'debate_context exceeds 160 chars.')
+    .regex(SAFE_TEXT_RE, 'debate_context may not contain angle brackets.')
+    .refine((s) => s === '' || s.length >= 10, {
+      message: 'debate_context must be empty or at least 10 chars.',
+    }),
+  debate_for_short: z
+    .string()
+    .max(240, 'debate_for_short exceeds 240 chars.')
+    .regex(SAFE_TEXT_RE, 'debate_for_short may not contain angle brackets.'),
+  debate_against_short: z
+    .string()
+    .max(240, 'debate_against_short exceeds 240 chars.')
+    .regex(SAFE_TEXT_RE, 'debate_against_short may not contain angle brackets.'),
 });
 type DropHeadlineRewriteOutput = z.infer<typeof DropHeadlineRewriteSchema>;
+
+const MAX_SHORT_WORDS = 20;
+
+/** Normalize curly/smart quotes to ASCII so the verbatim-quote check is
+ *  not fooled by stylistic quote substitution between the model output
+ *  and the source text. */
+function normalizeQuoteChars(s: string): string {
+  return s.replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
+}
+
+/** Count whitespace-separated words. Empty / whitespace-only → 0. */
+function countWords(s: string): number {
+  const trimmed = s.trim();
+  if (trimmed.length === 0) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+/** Truncate at a word boundary; preserves exactly `maxWords` whitespace-
+ *  separated tokens. No ellipsis — the model's attribution clause reads
+ *  cleanly if we clip at a word. */
+function truncateToWords(s: string, maxWords: number): string {
+  const words = s.trim().split(/\s+/);
+  if (words.length <= maxWords) return s.trim();
+  return words.slice(0, maxWords).join(' ');
+}
+
+/** Every substring inside paired ASCII quotes (" or ') that is 3+ chars
+ *  long must appear verbatim in `sourceText`. Pairs are matched lazily,
+ *  so a short with multiple quoted fragments is checked fragment-by-
+ *  fragment. Curly quotes are normalized to ASCII in both inputs before
+ *  the check. Short-under-3-char quoted fragments (likely stylistic
+ *  single letters) are ignored. */
+function allQuotesVerbatim(short: string, sourceText: string): boolean {
+  const normShort = normalizeQuoteChars(short);
+  const normSource = normalizeQuoteChars(sourceText);
+  const matches = [...normShort.matchAll(/["']([^"'\n]{3,})["']/g)];
+  for (const m of matches) {
+    if (!normSource.includes(m[1]!)) return false;
+  }
+  return true;
+}
+
+/** True iff debate_question is non-empty AND any of the other three
+ *  debate fields are empty — a half-filled debate payload is a prompt-
+ *  contract violation per §15 "all four empty together". */
+function isDebatePayloadPartial(r: DropHeadlineRewriteOutput): boolean {
+  if (r.debate_question === '') return false;
+  return (
+    r.debate_context.length === 0 ||
+    r.debate_for_short.length === 0 ||
+    r.debate_against_short.length === 0
+  );
+}
 
 /** Structured-output contract for the topic_fact_explainer task (A4).
  *  All four fields may be empty / null — "empty output preferred to a
@@ -442,8 +521,8 @@ export const dropPublishHandler: JobHandler = async (row, deps) => {
       if (!match) {
         void deps.alerter?.alert(
           'error',
-          'drop_publish operator pick failed sourcing',
-          `candidate=${escapeHtml(operatorCandidateId ?? '')} reason=not_in_eligible_set`,
+          "drop_publish operator pick isn't debatable",
+          `candidate=${escapeHtml(operatorCandidateId ?? '')} reason=not in eligible set`,
           { dedupKey: 'drop:operator_pick_failed:eligibility', dedupTtlMs: 60 * 60_000 },
         );
         deps.logger.warn({
@@ -452,21 +531,31 @@ export const dropPublishHandler: JobHandler = async (row, deps) => {
           reason: 'not_in_eligible_set',
         });
       } else {
-        const result = await walkCandidates(deps, [match], new Set(), true);
-        if (result) {
-          picked = result;
+        const attempt = await tryPublishCandidate(deps, match);
+        if (attempt.kind === 'ok') {
+          const runnerUp =
+            candidates.find((c) => c.dedup_cluster_id !== match.dedup_cluster_id) ?? null;
+          picked = {
+            chosen: match,
+            runnerUp,
+            blockExhausted: false,
+            source: attempt.source!,
+            rewrite: attempt.rewrite!,
+          };
           pickSource = 'operator';
         } else {
+          const reason = attempt.reason!;
+          logCandidateSkip(deps, match, reason);
           void deps.alerter?.alert(
             'error',
-            'drop_publish operator pick failed sourcing',
-            `candidate=${escapeHtml(operatorCandidateId ?? '')} reason=text_fetch_failed`,
-            { dedupKey: 'drop:operator_pick_failed:text_fetch', dedupTtlMs: 60 * 60_000 },
+            "drop_publish operator pick isn't debatable",
+            `candidate=${escapeHtml(operatorCandidateId ?? '')} reason=${reason} — ${humanCandidateSkipReason(reason)}`,
+            { dedupKey: `drop:operator_pick_failed:${reason}`, dedupTtlMs: 60 * 60_000 },
           );
           deps.logger.warn({
             event: 'drop_publish.operator_pick_sourcing_failed',
             candidateId: operatorCandidateId,
-            reason: 'text_fetch_failed',
+            reason,
           });
         }
       }
@@ -475,14 +564,24 @@ export const dropPublishHandler: JobHandler = async (row, deps) => {
     if (!picked && candidates.length > 0) {
       const heatTop = await pickHeatTopCandidate(deps, candidates);
       if (heatTop) {
-        const result = await walkCandidates(deps, [heatTop], new Set(), true);
-        if (result) {
-          picked = result;
+        const attempt = await tryPublishCandidate(deps, heatTop);
+        if (attempt.kind === 'ok') {
+          const runnerUp =
+            candidates.find((c) => c.dedup_cluster_id !== heatTop.dedup_cluster_id) ?? null;
+          picked = {
+            chosen: heatTop,
+            runnerUp,
+            blockExhausted: false,
+            source: attempt.source!,
+            rewrite: attempt.rewrite!,
+          };
           pickSource = 'heat';
         } else {
+          logCandidateSkip(deps, heatTop, attempt.reason!);
           deps.logger.info({
             event: 'drop_publish.heat_top_sourcing_failed',
             candidateId: heatTop.id,
+            reason: attempt.reason,
           });
         }
       }
@@ -514,17 +613,15 @@ export const dropPublishHandler: JobHandler = async (row, deps) => {
     return;
   }
 
-  const { chosen, runnerUp, blockExhausted, source } = picked;
+  const { chosen, runnerUp, blockExhausted, source, rewrite } = picked;
   const curationMode = decideCurationMode({
     chosenScore: chosen.rank_score,
     runnerUpScore: runnerUp ? runnerUp.rank_score : null,
   });
 
-  // (6a) LLM rewrite — fed with the picked source's title/summary
-  //      (fetched text for reputable; candidate fields for primary).
-  const rewrite = await rewriteHeadlineSafely(deps, chosen, source);
-
-  // (6b) Fact explainer (A4).
+  // (6b) Fact explainer (A4). The LLM rewrite ran inside
+  //      tryPublishCandidate as part of the §12-§14 debate gate; the
+  //      chosen candidate's accepted rewrite is `picked.rewrite`.
   const factExplainer = await generateFactExplainerSafely(deps, chosen, source);
 
   // (7) Promote to news_topics. primary_source_url is the picked source
@@ -576,6 +673,11 @@ export const dropPublishHandler: JobHandler = async (row, deps) => {
       additional_sources: [],
       fact_explainer: factExplainer,
       fact_explainer_generated_at: factExplainer === null ? null : now.toISOString(),
+      debate_question: rewrite.debate_question.length > 0 ? rewrite.debate_question : null,
+      debate_context: rewrite.debate_context.length > 0 ? rewrite.debate_context : null,
+      debate_for_short: rewrite.debate_for_short.length > 0 ? rewrite.debate_for_short : null,
+      debate_against_short:
+        rewrite.debate_against_short.length > 0 ? rewrite.debate_against_short : null,
     })
     .select('id')
     .single()) as { data: { id: string } | null; error: { message: string } | null };
@@ -785,14 +887,35 @@ interface WalkResult {
   runnerUp: ActiveCandidate | null;
   blockExhausted: boolean;
   source: PickedSource;
+  rewrite: DropHeadlineRewriteOutput;
 }
 
-/** PR C: walk ranked candidates and return the first publishable one.
- *  "Publishable" means: unblocked (unless blockExhaustedMode) AND
- *    - primary/direct candidates: always publishable, use candidate URL.
- *    - reputable candidates: must have a global_event_id AND the cluster
- *      must yield readable news-type outlet text via fetchFirstReadable.
- *  Returns null if no candidate is publishable under the given mode. */
+/** Why a candidate attempt did not produce a publishable Drop. Logged
+ *  per-candidate as `drop_publish.candidate_skip` (with sub-event
+ *  `drop_publish.question_skip` when the cause is an empty §12 question);
+ *  the operator-pick path also surfaces it in its Telegram alert body. */
+type CandidateSkipReason =
+  | 'no_global_event_id'
+  | 'text_fetch_failed'
+  | 'rewrite_failed'
+  | 'no_fair_question'
+  | 'partial_debate_payload'
+  | 'fabricated_quotes';
+
+interface CandidateAttempt {
+  readonly kind: 'ok' | 'skip';
+  readonly reason?: CandidateSkipReason;
+  readonly source?: PickedSource;
+  readonly rewrite?: DropHeadlineRewriteOutput;
+}
+
+/** Walk ranked candidates and return the first publishable one. A
+ *  candidate is "publishable" iff `tryPublishCandidate` returns `ok` —
+ *  which bundles the §12-§14 debate gate (empty question / fabricated
+ *  quotes / word-cap retry) with the existing source-text fetch gate.
+ *  Honors blockedClusters in walk-mode (per-candidate skip of blocked
+ *  clusters) unless blockExhaustedMode is true (§5 "never skip a day"
+ *  pass B). Returns null if no candidate yielded a publishable Drop. */
 async function walkCandidates(
   deps: Parameters<JobHandler>[1],
   candidates: ReadonlyArray<ActiveCandidate>,
@@ -802,41 +925,174 @@ async function walkCandidates(
   const ranked = [...candidates].sort((a, b) => b.rank_score - a.rank_score);
   for (const chosen of ranked) {
     if (!blockExhaustedMode && blockedClusters.has(chosen.dedup_cluster_id)) continue;
-    if (chosen.evidence_tier === 'primary' || chosen.evidence_tier === 'direct') {
+    const attempt = await tryPublishCandidate(deps, chosen);
+    if (attempt.kind === 'ok') {
       const runnerUp = ranked.find((c) => c.dedup_cluster_id !== chosen.dedup_cluster_id) ?? null;
       return {
         chosen,
         runnerUp,
         blockExhausted: blockExhaustedMode,
-        source: pickedFromCandidate(chosen),
+        source: attempt.source!,
+        rewrite: attempt.rewrite!,
       };
     }
-    // Reputable path: require readable news-type outlet text.
-    if (!chosen.global_event_id) {
-      deps.logger.warn({
-        event: 'drop_publish.reputable_candidate_without_global_event_id',
-        candidateId: chosen.id,
-      });
-      continue;
-    }
-    const text = await tryFetchReputableText(deps, chosen);
-    if (text === null) {
-      deps.logger.info({
-        event: 'drop_publish.reputable_candidate_text_unavailable',
-        candidateId: chosen.id,
-        globalEventId: chosen.global_event_id,
-      });
-      continue;
-    }
-    const runnerUp = ranked.find((c) => c.dedup_cluster_id !== chosen.dedup_cluster_id) ?? null;
-    return {
-      chosen,
-      runnerUp,
-      blockExhausted: blockExhaustedMode,
-      source: pickedFromText(text),
-    };
+    logCandidateSkip(deps, chosen, attempt.reason!);
   }
   return null;
+}
+
+/** The fail-open rewrite — every field empty. Returned when the LLM
+ *  provider is throwing (fail-open posture, §header); the handler then
+ *  falls back to source.title verbatim for the headline and inserts
+ *  NULL on all four debate columns, matching a legacy Drop. */
+const EMPTY_REWRITE: DropHeadlineRewriteOutput = {
+  headline: '',
+  summary: '',
+  claim: '',
+  debate_question: '',
+  debate_context: '',
+  debate_for_short: '',
+  debate_against_short: '',
+};
+
+/** Try to make one candidate publishable: fetch its source text (for
+ *  reputable) and run the headline rewrite under the §12-§14 debate
+ *  gate. Returns `ok` + the picked source + the debate-complete rewrite
+ *  on success, or `skip` + a reason on a content gate failure
+ *  (empty question, partial payload, fabricated quotes). A rewrite THROW
+ *  (provider outage, Zod parse, etc.) does NOT skip the candidate — it
+ *  returns `ok` with EMPTY_REWRITE, preserving the fail-open contract
+ *  from the file header (Drop ships with raw source_title + NULL debate
+ *  columns on provider outage). Exposed for the operator-pick branch,
+ *  which calls this directly on the single operator-picked candidate so
+ *  it can surface the specific content-gate failure in its Telegram
+ *  alert. */
+async function tryPublishCandidate(
+  deps: Parameters<JobHandler>[1],
+  candidate: ActiveCandidate,
+): Promise<CandidateAttempt> {
+  let source: PickedSource;
+  if (candidate.evidence_tier === 'primary' || candidate.evidence_tier === 'direct') {
+    source = pickedFromCandidate(candidate);
+  } else {
+    if (!candidate.global_event_id) {
+      return { kind: 'skip', reason: 'no_global_event_id' };
+    }
+    const text = await tryFetchReputableText(deps, candidate);
+    if (text === null) {
+      return { kind: 'skip', reason: 'text_fetch_failed' };
+    }
+    source = pickedFromText(text);
+  }
+  const rewriteOutcome = await runRewriteWithRetries(deps, candidate, source);
+  if (rewriteOutcome.kind === 'ok') {
+    return { kind: 'ok', source, rewrite: rewriteOutcome.rewrite };
+  }
+  // Provider-level failure → fail-open (same contract as before the
+  // debate gate landed). Content-level failures skip the candidate so
+  // the walker can try the next one.
+  if (rewriteOutcome.reason === 'rewrite_failed') {
+    return { kind: 'ok', source, rewrite: EMPTY_REWRITE };
+  }
+  return rewriteOutcome;
+}
+
+/** Run drop_headline_rewrite under the §12-§14 debate gate, with at
+ *  most one regenerate-retry. Resolution rules:
+ *    - first throws         → skip rewrite_failed (no retry — the dedup
+ *                             alerter already fired; retry would just
+ *                             re-fire against the same provider outage).
+ *    - debate_question=''   → skip no_fair_question.
+ *    - partial payload      → skip partial_debate_payload.
+ *    - fabricated quotes    → retry once; if retry still has fabricated
+ *                             quotes, skip fabricated_quotes.
+ *    - word-cap overrun     → retry once; if retry still over, truncate
+ *                             the offending short(s) at a word boundary
+ *                             and return ok.
+ *    - retry empty/partial  → the retry's judgment wins: skip accordingly.
+ */
+async function runRewriteWithRetries(
+  deps: Parameters<JobHandler>[1],
+  candidate: ActiveCandidate,
+  source: PickedSource,
+): Promise<
+  { kind: 'ok'; rewrite: DropHeadlineRewriteOutput } | { kind: 'skip'; reason: CandidateSkipReason }
+> {
+  const sourceText = normalizeQuoteChars(`${source.title}\n${source.summary ?? ''}`);
+  const first = await rewriteOnce(deps, candidate, source);
+  if (first === 'failed') return { kind: 'skip', reason: 'rewrite_failed' };
+  if (first.debate_question === '') return { kind: 'skip', reason: 'no_fair_question' };
+  if (isDebatePayloadPartial(first)) return { kind: 'skip', reason: 'partial_debate_payload' };
+
+  const firstQuotesOk =
+    allQuotesVerbatim(first.debate_for_short, sourceText) &&
+    allQuotesVerbatim(first.debate_against_short, sourceText);
+  const firstWordsOk =
+    countWords(first.debate_for_short) <= MAX_SHORT_WORDS &&
+    countWords(first.debate_against_short) <= MAX_SHORT_WORDS;
+  if (firstQuotesOk && firstWordsOk) return { kind: 'ok', rewrite: first };
+
+  const retry = await rewriteOnce(deps, candidate, source);
+  if (retry === 'failed') return { kind: 'skip', reason: 'rewrite_failed' };
+  if (retry.debate_question === '') return { kind: 'skip', reason: 'no_fair_question' };
+  if (isDebatePayloadPartial(retry)) return { kind: 'skip', reason: 'partial_debate_payload' };
+
+  const retryQuotesOk =
+    allQuotesVerbatim(retry.debate_for_short, sourceText) &&
+    allQuotesVerbatim(retry.debate_against_short, sourceText);
+  if (!retryQuotesOk) return { kind: 'skip', reason: 'fabricated_quotes' };
+
+  const needsTruncate =
+    countWords(retry.debate_for_short) > MAX_SHORT_WORDS ||
+    countWords(retry.debate_against_short) > MAX_SHORT_WORDS;
+  if (!needsTruncate) return { kind: 'ok', rewrite: retry };
+  return {
+    kind: 'ok',
+    rewrite: {
+      ...retry,
+      debate_for_short:
+        countWords(retry.debate_for_short) > MAX_SHORT_WORDS
+          ? truncateToWords(retry.debate_for_short, MAX_SHORT_WORDS)
+          : retry.debate_for_short,
+      debate_against_short:
+        countWords(retry.debate_against_short) > MAX_SHORT_WORDS
+          ? truncateToWords(retry.debate_against_short, MAX_SHORT_WORDS)
+          : retry.debate_against_short,
+    },
+  };
+}
+
+function logCandidateSkip(
+  deps: Parameters<JobHandler>[1],
+  candidate: ActiveCandidate,
+  reason: CandidateSkipReason,
+): void {
+  const event =
+    reason === 'no_fair_question' ? 'drop_publish.question_skip' : 'drop_publish.candidate_skip';
+  deps.logger.info({
+    event,
+    candidateId: candidate.id,
+    globalEventId: candidate.global_event_id,
+    evidenceTier: candidate.evidence_tier,
+    reason,
+  });
+}
+
+function humanCandidateSkipReason(reason: CandidateSkipReason): string {
+  switch (reason) {
+    case 'no_global_event_id':
+      return "the pick has no cluster ID (can't source the article text)";
+    case 'text_fetch_failed':
+      return "couldn't fetch the article text from any cluster outlet";
+    case 'rewrite_failed':
+      return 'the headline rewrite AI call failed';
+    case 'no_fair_question':
+      return 'no fair yes/no question emerged from the source';
+    case 'partial_debate_payload':
+      return 'the rewrite returned a half-filled debate payload';
+    case 'fabricated_quotes':
+      return 'the rewrite produced quotation marks not found verbatim in the source';
+  }
 }
 
 /** Load a reputable candidate's GDELT cluster outlets + best_news_url,
@@ -954,22 +1210,24 @@ async function stampPayload(
   }
 }
 
-/** Call the ai-fabric drop_headline_rewrite task.
- *  PR C: now takes a PickedSource (fetched text for reputable;
- *  candidate fields for primary/direct). */
-async function rewriteHeadlineSafely(
+/** Call the ai-fabric drop_headline_rewrite task once. Returns the
+ *  parsed output on success, or the `'failed'` sentinel on throw or
+ *  when deps.invoke is absent (for which the caller treats it the
+ *  same as a thrown provider error — "skip this candidate"). All
+ *  logging + Telegram alerter wiring lives here so the per-candidate
+ *  attempt loop in `runRewriteWithRetries` stays declarative. */
+async function rewriteOnce(
   deps: Parameters<JobHandler>[1],
   candidate: ActiveCandidate,
   source: PickedSource,
-): Promise<DropHeadlineRewriteOutput> {
-  const empty: DropHeadlineRewriteOutput = { headline: '', summary: '', claim: '' };
+): Promise<DropHeadlineRewriteOutput | 'failed'> {
   if (!deps.invoke) {
     deps.logger.warn({
       event: 'drop_publish.rewrite_skipped',
       reason: 'no_invoke',
       candidateId: candidate.id,
     });
-    return empty;
+    return 'failed';
   }
   try {
     const result = await deps.invoke({
@@ -985,7 +1243,7 @@ async function rewriteHeadlineSafely(
       schema: DropHeadlineRewriteSchema,
       env: deps.providerEnv ?? { xaiAvailable: false, perplexityAvailable: false },
       projectedUsd: REWRITE_PROJECTED_USD,
-      maxTokens: 512,
+      maxTokens: 1024,
     });
     return result.output as DropHeadlineRewriteOutput;
   } catch (err) {
@@ -1004,7 +1262,7 @@ async function rewriteHeadlineSafely(
         dedupTtlMs: 60 * 60_000,
       },
     );
-    return empty;
+    return 'failed';
   }
 }
 
@@ -1140,6 +1398,14 @@ export const __testing = {
   CLUSTER_BLOCK_DAYS,
   DOMINANCE_RATIO,
   PER_CANDIDATE_TEXT_FETCH_ATTEMPTS,
+  MAX_SHORT_WORDS,
   sanitizeClaimContextField,
   factExplainerSafeParse: (value: unknown) => FactExplainerSchema.safeParse(value),
+  dropHeadlineRewriteSafeParse: (value: unknown) => DropHeadlineRewriteSchema.safeParse(value),
+  countWords,
+  truncateToWords,
+  allQuotesVerbatim,
+  isDebatePayloadPartial,
+  normalizeQuoteChars,
+  humanCandidateSkipReason,
 };
