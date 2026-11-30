@@ -38,10 +38,10 @@ describe('/login — client-side geo gate', () => {
     expect(LOGIN).toMatch(/fetch\('\/api\/geo'/);
   });
 
-  it("blocks on a non-US country but allows '' (unknown, local dev)", () => {
+  it("blocks on a non-allowed country but allows '' (unknown, local dev)", () => {
     // Guard against a regression that would block local-dev users
     // whose edge has no country tag.
-    expect(LOGIN).toMatch(/c && c !== 'US' \? 'block' : 'allow'/);
+    expect(LOGIN).toMatch(/c && !isAllowedCountry\(c\) \? 'block' : 'allow'/);
   });
 
   it('disables the Send-code button when geoBlocked', () => {
@@ -55,13 +55,15 @@ describe('/login — client-side geo gate', () => {
   });
 
   it('shows the US-only notice copy when geoBlocked', () => {
-    expect(LOGIN).toMatch(/Diktat is only available in the US right now\./);
+    expect(LOGIN).toMatch(/Diktat is only available in the US and its territories right now\./);
     expect(LOGIN).toMatch(/\{geoBlocked && \(/);
     expect(LOGIN).toMatch(/\{US_ONLY_NOTICE\}/);
   });
 
   it('maps the ?error=not_us callback bounce to the same notice', () => {
-    expect(LOGIN).toMatch(/not_us:\s*'Diktat is only available in the US right now\.'/);
+    expect(LOGIN).toMatch(
+      /not_us:\s*'Diktat is only available in the US and its territories right now\.'/,
+    );
   });
 
   it('refuses to call signInWithOtp when geoBlocked (defence-in-depth)', () => {
@@ -89,14 +91,14 @@ describe('/auth/callback — server-side geo gate (final enforcement)', () => {
     expect(exchangeIdx).toBeGreaterThan(headerIdx);
   });
 
-  it('bounces non-US to /login?error=not_us without setting a session cookie', () => {
-    expect(CALLBACK).toMatch(/country && country !== 'US'/);
+  it('bounces non-allowed to /login?error=not_us without setting a session cookie', () => {
+    expect(CALLBACK).toMatch(/country && !isAllowedCountry\(country\)/);
     expect(CALLBACK).toMatch(/\/login\?error=not_us/);
   });
 
   it("allows empty country (local dev / lookup failure) — mirrors /login's posture", () => {
-    // `country && country !== 'US'` short-circuits on empty.
-    expect(CALLBACK).toMatch(/if \(country && country !== 'US'\) \{\s*return/);
+    // `country && !isAllowedCountry(country)` short-circuits on empty.
+    expect(CALLBACK).toMatch(/if \(country && !isAllowedCountry\(country\)\) \{\s*return/);
   });
 });
 
@@ -110,8 +112,8 @@ describe('/auth/confirm — magic-link path hits the same gate', () => {
     expect(verifyIdx).toBeGreaterThan(headerIdx);
   });
 
-  it('bounces non-US to /login?error=not_us', () => {
-    expect(CONFIRM).toMatch(/country && country !== 'US'/);
+  it('bounces non-allowed to /login?error=not_us', () => {
+    expect(CONFIRM).toMatch(/country && !isAllowedCountry\(country\)/);
     expect(CONFIRM).toMatch(/\/login\?error=not_us/);
   });
 });

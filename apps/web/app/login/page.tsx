@@ -12,6 +12,7 @@ import { useSearchParams } from 'next/navigation';
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 
 import { TurnstileWidget } from '../../components/TurnstileWidget';
+import { isAllowedCountry } from '../../lib/country-gate';
 import { clientEnv } from '../../lib/env';
 import { getBrowserSupabaseClient } from '../../lib/supabase/browser';
 
@@ -40,13 +41,13 @@ const CALLBACK_ERRORS: Record<string, string> = {
   missing_code: 'Sign-in link was incomplete. Request a new code.',
   exchange_failed: 'Sign-in link expired or already used. Request a new code.',
   // Wording is kept in lockstep with the Before-User-Created hook's
-  // country-gate reject message (migration 20261124000000) so the user
+  // country-gate reject message (migration 20261207000000) so the user
   // sees one consistent sentence across the edge-side block, the
   // callback bounce, and the hook reject.
-  not_us: 'Diktat is only available in the US right now.',
+  not_us: 'Diktat is only available in the US and its territories right now.',
 };
 
-const US_ONLY_NOTICE = 'Diktat is only available in the US right now.';
+const US_ONLY_NOTICE = 'Diktat is only available in the US and its territories right now.';
 
 // Three states: unknown (initial / local dev / lookup failed), US (allow),
 // non-US (block the form). The /api/geo route returns '' on unknown; the
@@ -88,7 +89,7 @@ function LoginInner() {
         // failure). The callback re-checks server-side so a
         // false-allow here still gets caught before session cookies
         // are set.
-        setGeo({ kind: c && c !== 'US' ? 'block' : 'allow' });
+        setGeo({ kind: c && !isAllowedCountry(c) ? 'block' : 'allow' });
       })
       .catch(() => {
         if (!cancelled) setGeo({ kind: 'allow' });
