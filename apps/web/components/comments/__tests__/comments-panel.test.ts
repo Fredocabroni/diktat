@@ -93,10 +93,29 @@ describe('CommentsPanel — source invariants', () => {
     expect(replyBody).not.toMatch(/parentId=\{reply\.id\}/);
   });
 
-  it('sort tabs: top | new, aria-selected reflects state', () => {
-    expect(SRC).toMatch(/\['top', 'new'\] as const/);
+  it('sort tabs: top | new | steelmen, aria-selected reflects state', () => {
+    expect(SRC).toMatch(/\['top', 'new', 'steelmen'\] as const/);
     expect(SRC).toMatch(/aria-selected=\{active\}/);
     expect(SRC).toMatch(/role="tab"/);
+  });
+
+  it('steelman label renders on comments where steelman is true', () => {
+    expect(SRC).toMatch(/comment\.steelman \? <SteelmanLabel \/> : null/);
+    expect(SRC).toMatch(/reply\.steelman \? <SteelmanLabel \/> : null/);
+    expect(SRC).toMatch(/data-component="CommentsPanel\.SteelmanLabel"/);
+  });
+
+  it('composer shows the steelman checkbox only in reply mode', () => {
+    // The checkbox block is gated by `parentId ?` — top-level composer
+    // (parentId=null) never offers it.
+    expect(SRC).toMatch(/data-component="CommentsPanel\.SteelmanToggle"/);
+    expect(SRC).toMatch(/\{parentId \? \(\s*<label[\s\S]{0,300}CommentsPanel\.SteelmanToggle/);
+  });
+
+  it('composer sends the steelman flag on create', () => {
+    expect(SRC).toMatch(
+      /create\.mutateAsync\(\{\s*topicId,\s*parentId,\s*body:\s*trimmed,\s*steelman\s*\}\)/,
+    );
   });
 
   it('sort switch triggers a refetch via useInfiniteQuery dependency on sort', () => {

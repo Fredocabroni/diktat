@@ -27,7 +27,7 @@ const LIST_PAGE_SIZE = 20;
 const REPLY_PAGE_SIZE = 20;
 const INLINE_REPLY_PREVIEW = 3;
 
-const SORT_SCHEMA = z.enum(['top', 'new']).default('new');
+const SORT_SCHEMA = z.enum(['top', 'new', 'steelmen']).default('new');
 
 interface CommentRow {
   readonly id: string;
@@ -42,6 +42,9 @@ interface CommentRow {
   // Denormalised by the comments_reply_recount trigger. Optional so
   // reply rows (which never carry replies) and older fixtures type-check.
   readonly reply_count?: number;
+  // Added in migration 20261208000000. Optional so older row fixtures
+  // (no column) type-check.
+  readonly steelman?: boolean;
   readonly created_at: string;
 }
 
@@ -57,6 +60,7 @@ export interface CommentOut {
   readonly likeCount: number;
   readonly likedByMe: boolean;
   readonly isMine: boolean;
+  readonly steelman: boolean;
 }
 
 function toCommentOut(row: CommentRow, userId: string, likedSet: Set<string>): CommentOut {
@@ -78,6 +82,7 @@ function toCommentOut(row: CommentRow, userId: string, likedSet: Set<string>): C
     likeCount: row.like_count,
     likedByMe: likedSet.has(row.id),
     isMine: row.user_id === userId,
+    steelman: row.steelman === true,
   };
 }
 
@@ -177,13 +182,23 @@ export const commentsRouter = router({
       let q = (ctx.db as any)
         .from('comments')
         .select(
-          'id, topic_id, parent_id, user_id, handle, stance, body, deleted_at, like_count, reply_count, created_at',
+          'id, topic_id, parent_id, user_id, handle, stance, body, deleted_at, like_count, reply_count, steelman, has_steelman_reply, created_at',
         )
         .eq('topic_id', input.topicId)
         .is('parent_id', null)
         .limit(LIST_PAGE_SIZE + 1);
       if (input.sort === 'new') {
         q = q.order('created_at', { ascending: false });
+        if (input.cursor) q = q.lt('created_at', input.cursor);
+      } else if (input.sort === 'steelmen') {
+        // Parents whose reply thread includes any steelman reply first,
+        // then by recency. `has_steelman_reply` is a denorm maintained
+        // by the comments_steelman_parent_mark trigger (migration
+        // 20261208000000) so this order is a single btree scan, not a
+        // per-page correlated subquery.
+        q = q
+          .order('has_steelman_reply', { ascending: false })
+          .order('created_at', { ascending: false });
         if (input.cursor) q = q.lt('created_at', input.cursor);
       } else {
         // 'top' — like_count desc, created_at desc as stable tiebreak.
@@ -233,7 +248,7 @@ export const commentsRouter = router({
           const { data: rData, error: rErr } = (await (ctx.db as any)
             .from('comments')
             .select(
-              'id, topic_id, parent_id, user_id, handle, stance, body, deleted_at, like_count, created_at',
+              'id, topic_id, parent_id, user_id, handle, stance, body, deleted_at, like_count, steelman, created_at',
             )
             .eq('parent_id', parent.id)
             .order('created_at', { ascending: true })
@@ -298,7 +313,7 @@ export const commentsRouter = router({
       let q = (ctx.db as any)
         .from('comments')
         .select(
-          'id, topic_id, parent_id, user_id, handle, stance, body, deleted_at, like_count, created_at',
+          'id, topic_id, parent_id, user_id, handle, stance, body, deleted_at, like_count, steelman, created_at',
         )
         .eq('parent_id', input.commentId)
         .order('created_at', { ascending: true })
@@ -345,6 +360,10 @@ export const commentsRouter = router({
         // Trim on both sides at the edge. SQL re-checks after its own
         // btrim, so an empty-after-trim body raises 22023.
         body: z.string().trim().min(1, 'Say something.').max(BODY_MAX),
+        // Mark this reply as a steelman. SQL enforces the parent-
+        // required + opposite-side-parent invariants (migration
+        // 20261208000000).
+        steelman: z.boolean().optional().default(false),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -353,6 +372,7 @@ export const commentsRouter = router({
         p_topic_id: input.topicId,
         p_parent_id: input.parentId ?? null,
         p_body: input.body,
+        p_steelman: input.steelman,
       })) as {
         data: CommentRow | null;
         error: { code?: string; message?: string } | null;
@@ -413,6 +433,20 @@ export const commentsRouter = router({
               code: 'BAD_REQUEST',
               message: 'Parent comment is on a different topic.',
               cause: new Error('parent_topic_mismatch'),
+            });
+          }
+          if (msg.includes('steelman_requires_parent')) {
+            throw new TRPCError({
+              code: 'BAD_REQUEST',
+              message: 'A steelman must reply to someone.',
+              cause: new Error('steelman_requires_parent'),
+            });
+          }
+          if (msg.includes('steelman_requires_opposite_stance')) {
+            throw new TRPCError({
+              code: 'BAD_REQUEST',
+              message: 'A steelman replies to the opposite stance.',
+              cause: new Error('steelman_requires_opposite_stance'),
             });
           }
         }
