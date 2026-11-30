@@ -61,7 +61,7 @@ const listInputSchema = z
   .optional();
 
 const TOPIC_SELECT =
-  'id, headline, source_title, summary, primary_source_url, category, drop_at, dedup_cluster_id, curation_mode, is_block_exhausted, additional_sources, fact_explainer';
+  'id, headline, source_title, summary, primary_source_url, category, drop_at, dedup_cluster_id, curation_mode, is_block_exhausted, additional_sources, fact_explainer, debate_question, debate_context, debate_for_short, debate_against_short';
 
 interface TopicRow {
   id: string;
@@ -79,6 +79,14 @@ interface TopicRow {
   // { for_summary, against_summary, source_url, posture }. See
   // packages/ai-fabric/src/prompts/fact-explainer.ts for the contract.
   fact_explainer: unknown;
+  // Question-first Drop payload (migration 20261206000000). All four
+  // are nullable; legacy Drops predating the migration carry NULL on
+  // every column. See apps/workers/src/jobs/drop-publish.ts for the
+  // write-side gate (empty question → candidate skipped, never inserted).
+  debate_question: string | null;
+  debate_context: string | null;
+  debate_for_short: string | null;
+  debate_against_short: string | null;
 }
 
 /** Narrow + validate the fact_explainer JSON shape before returning
@@ -95,6 +103,44 @@ interface TopicRow {
 const FACT_EXPLAINER_FOR_SUMMARY_MAX = 1000;
 const FACT_EXPLAINER_AGAINST_SUMMARY_MAX = 1000;
 const FACT_EXPLAINER_SOURCE_URL_MAX = 2000;
+
+/** Narrow the four question-first Drop columns before returning to the
+ *  client. Mirror the SQL CHECK shape (10-100 chars ending '?' for
+ *  question, 10-160 for context, 1-240 for shorts, no angle brackets).
+ *  A row that drifts from that shape (direct psql insert, future looser
+ *  code path) reads as null — the UI then falls through to the legacy
+ *  card. Treats empty string and malformed shape identically — nothing
+ *  in the pipeline inserts empty strings (empty question skips the
+ *  candidate entirely), so empty is a drift signal. */
+const DEBATE_QUESTION_MAX = 100;
+const DEBATE_CONTEXT_MAX = 160;
+const DEBATE_SHORT_MAX = 240;
+
+function hasAngleBrackets(s: string): boolean {
+  return s.includes('<') || s.includes('>');
+}
+
+function parseDebateQuestion(raw: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  if (raw.length < 10 || raw.length > DEBATE_QUESTION_MAX) return null;
+  if (!raw.endsWith('?')) return null;
+  if (hasAngleBrackets(raw)) return null;
+  return raw;
+}
+
+function parseDebateContext(raw: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  if (raw.length < 10 || raw.length > DEBATE_CONTEXT_MAX) return null;
+  if (hasAngleBrackets(raw)) return null;
+  return raw;
+}
+
+function parseDebateShort(raw: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  if (raw.length < 1 || raw.length > DEBATE_SHORT_MAX) return null;
+  if (hasAngleBrackets(raw)) return null;
+  return raw;
+}
 
 function parseFactExplainer(raw: unknown): {
   readonly for_summary: string;
@@ -343,6 +389,10 @@ export const feedRouter = router({
         additionalSources: Array.isArray(row.additional_sources) ? row.additional_sources : [],
         userStance: latestStance[row.id] ?? null,
         factExplainer: parseFactExplainer(row.fact_explainer),
+        debateQuestion: parseDebateQuestion(row.debate_question),
+        debateContext: parseDebateContext(row.debate_context),
+        debateForShort: parseDebateShort(row.debate_for_short),
+        debateAgainstShort: parseDebateShort(row.debate_against_short),
       }));
 
       return { topics };

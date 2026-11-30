@@ -955,6 +955,10 @@ export type Database = {
           category: string | null
           created_at: string
           curation_mode: string | null
+          debate_against_short: string | null
+          debate_context: string | null
+          debate_for_short: string | null
+          debate_question: string | null
           dedup_cluster_id: string | null
           drop_at: string | null
           fact_explainer: Json | null
@@ -976,6 +980,10 @@ export type Database = {
           category?: string | null
           created_at?: string
           curation_mode?: string | null
+          debate_against_short?: string | null
+          debate_context?: string | null
+          debate_for_short?: string | null
+          debate_question?: string | null
           dedup_cluster_id?: string | null
           drop_at?: string | null
           fact_explainer?: Json | null
@@ -997,6 +1005,10 @@ export type Database = {
           category?: string | null
           created_at?: string
           curation_mode?: string | null
+          debate_against_short?: string | null
+          debate_context?: string | null
+          debate_for_short?: string | null
+          debate_question?: string | null
           dedup_cluster_id?: string | null
           drop_at?: string | null
           fact_explainer?: Json | null

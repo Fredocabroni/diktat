@@ -7,3 +7,7 @@
 export function isOpenDebateEnabled(): boolean {
   return process.env.NEXT_PUBLIC_OPEN_DEBATE_ENABLED === 'true';
 }
+
+export function isQuestionDropEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_QUESTION_DROP_ENABLED === 'true';
+}

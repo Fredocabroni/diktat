@@ -22,6 +22,7 @@
 
 import type { ReactNode } from 'react';
 
+import { isQuestionDropEnabled } from '../../lib/flags';
 import { SplitBar, type SplitState } from './SplitBar';
 import { WhySourcesDialog } from './WhySourcesDialog';
 
@@ -43,6 +44,17 @@ export interface DropCardTopic {
     readonly source_url: string;
     readonly posture: 'contested' | 'single_sided' | 'empirical';
   } | null;
+  /** Question-first Drop (migration 20261206000000). When all four
+   *  below are non-null AND NEXT_PUBLIC_QUESTION_DROP_ENABLED is on,
+   *  the card renders the question above the stance grid, with the
+   *  context line + two attributed short sides side-by-side, and a
+   *  "Read the arguments" disclosure that expands to the full
+   *  fact_explainer for/against text. Legacy Drops (NULL on any of
+   *  these) render the existing headline+summary layout. */
+  readonly debateQuestion?: string | null;
+  readonly debateContext?: string | null;
+  readonly debateForShort?: string | null;
+  readonly debateAgainstShort?: string | null;
 }
 
 export type StanceAction = 'agree' | 'disagree' | 'skip';
@@ -167,6 +179,13 @@ export function DropCard({
   const source = parsePrimaryUrl(topic.primarySourceUrl);
   const categoryLabel = topic.category ? (CATEGORY_LABELS[topic.category] ?? topic.category) : null;
   const ritualKicker = variant === 'live' ? "Tonight's Drop" : "Yesterday's Drop";
+  const questionFirst =
+    isQuestionDropEnabled() &&
+    !!topic.debateQuestion &&
+    !!topic.debateContext &&
+    !!topic.debateForShort &&
+    !!topic.debateAgainstShort;
+  const headingId = questionFirst ? `drop-question-${topic.id}` : `drop-headline-${topic.id}`;
 
   // Display mode:
   //   locked view    → `locked !== null && !editing`
@@ -181,10 +200,11 @@ export function DropCard({
   return (
     <article
       role="article"
-      aria-labelledby={`drop-headline-${topic.id}`}
+      aria-labelledby={headingId}
       data-component="DropCard"
       data-variant={variant}
       data-mode={readOnly ? 'read_only' : isLockedView ? 'locked' : 'choose'}
+      data-layout={questionFirst ? 'question_first' : 'legacy'}
       className="flex flex-col gap-5 rounded-2xl border border-ink-300 bg-surface-card p-6 shadow-lg"
     >
       {banner}
@@ -200,22 +220,45 @@ export function DropCard({
             </span>
           ) : null}
         </div>
-        <h1
-          id={`drop-headline-${topic.id}`}
-          className="font-display text-2xl font-bold leading-tight text-text-primary"
-        >
-          {topic.headline}
-        </h1>
-        {topic.sourceTitle ? (
-          <p className="text-sm italic text-text-tertiary">Source · {topic.sourceTitle}</p>
-        ) : null}
+        {questionFirst ? (
+          <>
+            <h1
+              id={headingId}
+              className="font-display text-2xl font-bold leading-snug text-text-primary"
+            >
+              {topic.debateQuestion}
+            </h1>
+            <p className="text-sm leading-relaxed text-text-secondary">{topic.debateContext}</p>
+          </>
+        ) : (
+          <>
+            <h1
+              id={headingId}
+              className="font-display text-2xl font-bold leading-tight text-text-primary"
+            >
+              {topic.headline}
+            </h1>
+            {topic.sourceTitle ? (
+              <p className="text-sm italic text-text-tertiary">Source · {topic.sourceTitle}</p>
+            ) : null}
+          </>
+        )}
       </header>
 
-      {topic.summary ? (
-        <p className="text-sm leading-relaxed text-text-secondary">{topic.summary}</p>
-      ) : null}
-
-      {topic.factExplainer ? <FactExplainerPanel explainer={topic.factExplainer} /> : null}
+      {questionFirst ? (
+        <DebateShortSides
+          forShort={topic.debateForShort!}
+          againstShort={topic.debateAgainstShort!}
+          fullExplainer={topic.factExplainer ?? null}
+        />
+      ) : (
+        <>
+          {topic.summary ? (
+            <p className="text-sm leading-relaxed text-text-secondary">{topic.summary}</p>
+          ) : null}
+          {topic.factExplainer ? <FactExplainerPanel explainer={topic.factExplainer} /> : null}
+        </>
+      )}
 
       {source ? (
         <a
@@ -368,6 +411,76 @@ function StanceButton({
     >
       {label}
     </button>
+  );
+}
+
+interface DebateShortSidesProps {
+  readonly forShort: string;
+  readonly againstShort: string;
+  readonly fullExplainer: NonNullable<DropCardTopic['factExplainer']> | null;
+}
+
+/** Side-by-side For / Against cards with the ≤20-word attributed
+ *  paraphrases, plus a native <details> disclosure that expands to the
+ *  full fact-explainer for/against text when available. Used only on
+ *  the question-first Drop layout (flag + all four debate fields
+ *  present). */
+function DebateShortSides({
+  forShort,
+  againstShort,
+  fullExplainer,
+}: DebateShortSidesProps): React.JSX.Element {
+  return (
+    <section
+      aria-label="Debate sides"
+      data-component="DebateShortSides"
+      className="flex flex-col gap-3"
+    >
+      <div className="flex flex-col gap-3 md:flex-row md:gap-4">
+        <div
+          className="flex-1 rounded-xl border border-ink-300 bg-surface-raised p-4"
+          data-component="DebateShortSides.For"
+        >
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-success">for</p>
+          <p className="text-sm leading-relaxed text-text-primary">{forShort}</p>
+        </div>
+        <div
+          className="flex-1 rounded-xl border border-ink-300 bg-surface-raised p-4"
+          data-component="DebateShortSides.Against"
+        >
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-danger">against</p>
+          <p className="text-sm leading-relaxed text-text-primary">{againstShort}</p>
+        </div>
+      </div>
+      {fullExplainer && fullExplainer.for_summary.length > 0 ? (
+        <details
+          data-component="DebateShortSides.ReadMore"
+          className="group rounded-xl border border-ink-300 bg-surface-raised"
+        >
+          <summary className="cursor-pointer list-none px-4 py-3 text-xs font-semibold uppercase tracking-wide text-text-tertiary group-open:border-b group-open:border-ink-300">
+            Read the arguments
+          </summary>
+          <div className="flex flex-col gap-3 p-4 md:flex-row md:gap-4">
+            <div className="flex-1" data-component="DebateShortSides.ReadMore.For">
+              <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-success">for</p>
+              <p className="text-sm leading-relaxed text-text-primary">
+                {fullExplainer.for_summary}
+              </p>
+            </div>
+            {fullExplainer.against_summary.length > 0 ? (
+              <div className="flex-1" data-component="DebateShortSides.ReadMore.Against">
+                <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-danger">
+                  against
+                </p>
+                <p className="text-sm leading-relaxed text-text-primary">
+                  {fullExplainer.against_summary}
+                </p>
+              </div>
+            ) : null}
+          </div>
+        </details>
+      ) : null}
+    </section>
   );
 }
 
