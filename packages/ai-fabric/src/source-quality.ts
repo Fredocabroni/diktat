@@ -47,12 +47,19 @@ export function classifySourceQuality(url: string): SourceQuality {
   return 'other';
 }
 
+/** All grounded retrieval modes. 'none' is the memory-only path. */
+export type RetrievalMode = 'none' | 'perplexity' | 'fetched';
+
 /**
  * Compute the overall `authoritative` flag for a verdict.
  *
  * Not authoritative when:
  *   - the model answered from memory (retrieval_mode === 'none'); OR
- *   - every source stamp is `other` (even on a Perplexity-grounded call).
+ *   - every source stamp is `other` (even on a grounded call).
+ *
+ * 'fetched' (the orchestrator pulled the cited source's readable text
+ * and injected it into the prompt) is grounded the same way
+ * 'perplexity' is.
  *
  * The empty-sources case is treated as NOT authoritative — a
  * supported/refuted verdict with no sources at all cannot be rendered as
@@ -60,10 +67,10 @@ export function classifySourceQuality(url: string): SourceQuality {
  * defence-in-depth against future refine drift.)
  */
 export function deriveAuthoritative(
-  retrievalMode: 'none' | 'perplexity',
+  retrievalMode: RetrievalMode,
   sourceQualities: ReadonlyArray<SourceQuality>,
 ): boolean {
-  if (retrievalMode !== 'perplexity') return false;
+  if (retrievalMode === 'none') return false;
   if (sourceQualities.length === 0) return false;
   return sourceQualities.some((q) => q !== 'other');
 }

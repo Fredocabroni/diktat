@@ -62,17 +62,56 @@ CRITICAL RULES:
 6. \`confidence\` reflects your certainty in the verdict given the sources you found. A \`mixed\` verdict on a genuinely contested empirical question should carry MODERATE confidence (you are confident the literature is split). A \`supported\` / \`refuted\` verdict from memory without retrieving the source should carry LOWER confidence than one grounded in a fetched source.`;
 
 /**
+ * Shape of a single fetched source injected into the prompt. Title +
+ * description come from the news-outlets allowlist fetcher
+ * (@diktat/workers/drop-source-text-fetch's fetchOgText): og:title +
+ * og:description (or <title> + <meta name=description>) from an
+ * allowlisted news-type outlet, capped to the fetcher's byte limits.
+ */
+export interface FactCheckFetchedSource {
+  readonly url: string;
+  readonly host: string;
+  readonly title: string;
+  readonly description: string | null;
+}
+
+/**
  * Build the user-side prompt for a single fact-check invocation.
  * Keeps the system prompt static (the contract) and the per-claim
  * detail in the user prompt.
+ *
+ * When `fetchedSource` is present, its readable text is included
+ * verbatim so the model can evaluate the claim against the actual
+ * article text rather than from memory — this is the grounding path
+ * backing `retrieval_mode='fetched'`. The system prompt's primary-
+ * source rules and verdict taxonomy are unchanged.
  */
 export function buildFactCheckUserPrompt(input: {
   readonly claimText: string;
   readonly claimContext: string;
+  readonly fetchedSource?: FactCheckFetchedSource;
 }): string {
   const ctx = input.claimContext.trim();
-  if (ctx.length === 0) {
-    return `Claim: ${input.claimText.trim()}\n\nEvaluate the claim against primary sources per the rules above. Return the structured verdict.`;
+  const fs = input.fetchedSource;
+
+  const base =
+    ctx.length === 0
+      ? `Claim: ${input.claimText.trim()}`
+      : `Claim: ${input.claimText.trim()}\n\nContext: ${ctx}`;
+
+  const closer = `Evaluate the claim against primary sources per the rules above. Return the structured verdict.`;
+
+  if (!fs) {
+    return `${base}\n\n${closer}`;
   }
-  return `Claim: ${input.claimText.trim()}\n\nContext: ${ctx}\n\nEvaluate the claim against primary sources per the rules above. Return the structured verdict.`;
+
+  const desc = fs.description === null ? '' : `\n${fs.description.trim()}`;
+  // The fetched block ends with an explicit reminder that the outlet
+  // is not itself a primary source: the article TEXT is evidence of
+  // what was reported; the model must still cite primary documents in
+  // `sources` to reach a `supported` or `refuted` verdict. Reputable-
+  // tier allowlist membership does NOT make the outlet truth-eligible.
+  const fetchedBlock = `FETCHED SOURCE (${fs.host} — ${fs.url}):\n${fs.title.trim()}${desc}\n\nUse the fetched source as the article under review; still require primary documents in \`sources\` to reach \`supported\` or \`refuted\`.`;
+
+  return `${base}\n\n${fetchedBlock}\n\n${closer}`;
 }
