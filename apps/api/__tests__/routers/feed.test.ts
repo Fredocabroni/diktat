@@ -345,6 +345,13 @@ describe('feedRouter.list', () => {
       // explainer (fail path or pre-A4 row). Dedicated factExplainer
       // round-trip tests below.
       factExplainer: null,
+      // Migration 20261206000000: question-first Drop payload. Null
+      // on legacy rows (DROP_ROW predates the migration); dedicated
+      // round-trip tests below.
+      debateQuestion: null,
+      debateContext: null,
+      debateForShort: null,
+      debateAgainstShort: null,
     });
     // Query shape: select → eq(is_drop, true) → lte(drop_at, cursor) → order desc → limit 1.
     const ops = calls.ops.map((o) => o.op);
