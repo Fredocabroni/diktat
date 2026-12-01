@@ -12,9 +12,9 @@ const DROP_CARD = readFileSync(new URL('../DropCard.tsx', import.meta.url), 'utf
 const FLAGS = readFileSync(new URL('../../../lib/flags.ts', import.meta.url), 'utf8');
 
 describe('isQuestionDropEnabled — NEXT_PUBLIC_QUESTION_DROP_ENABLED flag', () => {
-  it('is defined in apps/web/lib/flags.ts, default off, read from NEXT_PUBLIC_QUESTION_DROP_ENABLED', () => {
+  it('is defined in apps/web/lib/flags.ts, default on, read from NEXT_PUBLIC_QUESTION_DROP_ENABLED', () => {
     expect(FLAGS).toMatch(/export function isQuestionDropEnabled\(\): boolean/);
-    expect(FLAGS).toMatch(/process\.env\.NEXT_PUBLIC_QUESTION_DROP_ENABLED === 'true'/);
+    expect(FLAGS).toMatch(/process\.env\.NEXT_PUBLIC_QUESTION_DROP_ENABLED !== 'false'/);
   });
 });
 

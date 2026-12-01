@@ -8,6 +8,9 @@ export function isOpenDebateEnabled(): boolean {
   return process.env.NEXT_PUBLIC_OPEN_DEBATE_ENABLED === 'true';
 }
 
+// Default ON: question-first is the shipping Drop layout. Only an
+// explicit 'false' turns it off, so a missing env (Vercel dashboard
+// unreachable) does not silently flip the app back to the legacy card.
 export function isQuestionDropEnabled(): boolean {
-  return process.env.NEXT_PUBLIC_QUESTION_DROP_ENABLED === 'true';
+  return process.env.NEXT_PUBLIC_QUESTION_DROP_ENABLED !== 'false';
 }
