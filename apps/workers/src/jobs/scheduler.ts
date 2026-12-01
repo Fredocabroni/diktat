@@ -38,6 +38,7 @@ import { xTrendsPollHandler } from './heat/x-trends-poll.js';
 import { dataMinimizationSweepHandler } from './data-minimization-sweep.js';
 import { localBoundarySweepHandler } from './local-boundary-sweep.js';
 import { newsDedupRankHandler } from './news-dedup-rank.js';
+import { orphanBattleReaperHandler } from './orphan-battle-reaper.js';
 import { buildNewsIngestHandler } from './news-ingest.js';
 import { buildPushDeliverHandler, type WebPushSender } from './push-deliver.js';
 import { riskPushHandler } from './risk-push.js';
@@ -419,6 +420,7 @@ export const defaultHandlers: Readonly<Record<string, JobHandler>> = Object.free
   drop_shadow_digest: dropShadowDigestHandler,
   telegram_digest_send: telegramDigestSendHandler,
   lopsided_drop_check: lopsidedDropCheckHandler,
+  orphan_battle_reaper: orphanBattleReaperHandler,
 });
 
 /** Build the runtime registry. The push_deliver handler is a factory because

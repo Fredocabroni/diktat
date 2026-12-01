@@ -175,6 +175,7 @@ describe('runSchedulerTick', () => {
           'drop_shadow_digest',
           'telegram_digest_send',
           'lopsided_drop_check',
+          'orphan_battle_reaper',
         ],
         p_worker_id: 'w1',
       },
