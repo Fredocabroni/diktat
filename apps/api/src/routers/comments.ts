@@ -45,6 +45,9 @@ interface CommentRow {
   // Added in migration 20261208000000. Optional so older row fixtures
   // (no column) type-check.
   readonly steelman?: boolean;
+  // Denorm added in migration 20261208000000. Optional for the same
+  // back-compat reason as `steelman`. Populated on top-level rows only.
+  readonly has_steelman_reply?: boolean;
   readonly created_at: string;
 }
 
@@ -122,6 +125,70 @@ function cursorFromRow(row: CommentRow): string {
   return row.created_at;
 }
 
+/** Compound cursor for the `steelmen` sort. The sort is
+ *  (has_steelman_reply desc, created_at desc, id desc); the plain
+ *  created_at cursor cannot distinguish rows that straddle the
+ *  has_steelman_reply boundary or share a created_at timestamp, so
+ *  the server emits this JSON shape and parses it back on the next
+ *  call. Format is server-controlled; the client echoes it verbatim. */
+interface SteelmenCursor {
+  readonly hsr: boolean;
+  readonly createdAt: string;
+  readonly id: string;
+}
+
+function steelmenCursorFromRow(row: CommentRow): string {
+  return JSON.stringify({
+    hsr: row.has_steelman_reply === true,
+    createdAt: row.created_at,
+    id: row.id,
+  } satisfies SteelmenCursor);
+}
+
+// Strict UUID v1-v8 — the cursor's `id` field is interpolated verbatim
+// into the PostgREST `.or()` filter DSL (see validateListCursor comment
+// above). A loose `string` type-check would let an authenticated caller
+// smuggle commas / nested PostgREST operators through the cursor and
+// reshape the keyset predicate. RLS + the sibling topic-pin block
+// cross-topic leaks either way, but belt-and-braces: reject anything
+// that isn't a strict UUID here.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Strict ISO-8601 datetime with mandatory timezone. Matches what the
+// server emits in `row.created_at` (Postgres `timestamptz` → ISO with
+// `Z` or `±HH:MM`). Same reasoning as UUID_RE above.
+const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function parseSteelmenCursor(s: string): SteelmenCursor | null {
+  try {
+    const obj = JSON.parse(s) as unknown;
+    if (typeof obj !== 'object' || obj === null) return null;
+    const o = obj as Record<string, unknown>;
+    if (typeof o.hsr !== 'boolean') return null;
+    if (typeof o.createdAt !== 'string') return null;
+    if (typeof o.id !== 'string') return null;
+    if (!ISO_DATETIME_RE.test(o.createdAt)) return null;
+    if (!UUID_RE.test(o.id)) return null;
+    return { hsr: o.hsr, createdAt: o.createdAt, id: o.id };
+  } catch {
+    return null;
+  }
+}
+
+/** Zod validator for the list cursor. Accepts either a bare ISO
+ *  timestamp (for 'new' / 'top' sorts) OR the compound JSON cursor
+ *  (for 'steelmen'). In both cases the embedded timestamp must not
+ *  be in the future — defence against a caller preempting rows that
+ *  have not been written yet. */
+function validateListCursor(v: string | undefined): boolean {
+  if (v === undefined) return true;
+  const asDate = Date.parse(v);
+  if (!Number.isNaN(asDate)) return asDate <= Date.now();
+  const parsed = parseSteelmenCursor(v);
+  if (!parsed) return false;
+  const embedded = Date.parse(parsed.createdAt);
+  return !Number.isNaN(embedded) && embedded <= Date.now();
+}
+
 export const commentsRouter = router({
   // Non-deleted top-level comment count for a topic. Used by the UI
   // affordance "comments · N" under the vote/split area so the toggle
@@ -165,15 +232,13 @@ export const commentsRouter = router({
       z.object({
         topicId: z.string().uuid(),
         sort: SORT_SCHEMA,
-        // ISO timestamp; keyset pagination. Refuse future cursors so
-        // a `cursor=9999-...` call cannot preempt newly-written rows.
-        cursor: z
-          .string()
-          .datetime()
-          .optional()
-          .refine((v) => v === undefined || Date.parse(v) <= Date.now(), {
-            message: 'cursor must not be in the future',
-          }),
+        // Server-controlled opaque cursor. Plain ISO timestamp for
+        // 'new' / 'top'; compound JSON for 'steelmen' (see
+        // `SteelmenCursor`). Future-dated cursors are refused so a
+        // caller can't preempt rows that haven't been written yet.
+        cursor: z.string().optional().refine(validateListCursor, {
+          message: 'cursor must not be in the future or malformed',
+        }),
       }),
     )
     .query(async ({ ctx, input }) => {
@@ -195,11 +260,36 @@ export const commentsRouter = router({
         // then by recency. `has_steelman_reply` is a denorm maintained
         // by the comments_steelman_parent_mark trigger (migration
         // 20261208000000) so this order is a single btree scan, not a
-        // per-page correlated subquery.
+        // per-page correlated subquery. The `id` leg is a stable
+        // tiebreak so rows that share a created_at second never
+        // duplicate across pages.
         q = q
           .order('has_steelman_reply', { ascending: false })
-          .order('created_at', { ascending: false });
-        if (input.cursor) q = q.lt('created_at', input.cursor);
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false });
+        if (input.cursor) {
+          const parsed = parseSteelmenCursor(input.cursor);
+          if (parsed) {
+            // Compound keyset predicate matching the order above:
+            //   (hsr < c.hsr) OR
+            //   (hsr = c.hsr AND (created_at, id) < (c.createdAt, c.id))
+            // When c.hsr = false there are no hsr=false<false rows,
+            // so the first disjunct is suppressed to avoid noise in
+            // the PostgREST filter.
+            const cEsc = parsed.createdAt;
+            const iEsc = parsed.id;
+            if (parsed.hsr) {
+              q = q.or(
+                `has_steelman_reply.eq.false,` +
+                  `and(has_steelman_reply.eq.true,or(created_at.lt.${cEsc},and(created_at.eq.${cEsc},id.lt.${iEsc})))`,
+              );
+            } else {
+              q = q
+                .eq('has_steelman_reply', false)
+                .or(`created_at.lt.${cEsc},and(created_at.eq.${cEsc},id.lt.${iEsc})`);
+            }
+          }
+        }
       } else {
         // 'top' — like_count desc, created_at desc as stable tiebreak.
         // Filter soft-deleted rows: a tombstone with historical likes
@@ -287,9 +377,13 @@ export const commentsRouter = router({
         };
       });
 
-      const nextCursor = hasMore
-        ? cursorFromRow(pageRows[pageRows.length - 1] as CommentRow)
-        : null;
+      const last = pageRows[pageRows.length - 1] as CommentRow | undefined;
+      const nextCursor =
+        hasMore && last
+          ? input.sort === 'steelmen'
+            ? steelmenCursorFromRow(last)
+            : cursorFromRow(last)
+          : null;
       return { items, nextCursor };
     }),
 
@@ -438,14 +532,14 @@ export const commentsRouter = router({
           if (msg.includes('steelman_requires_parent')) {
             throw new TRPCError({
               code: 'BAD_REQUEST',
-              message: 'A steelman must reply to someone.',
+              message: 'you can only steelman a reply.',
               cause: new Error('steelman_requires_parent'),
             });
           }
           if (msg.includes('steelman_requires_opposite_stance')) {
             throw new TRPCError({
               code: 'BAD_REQUEST',
-              message: 'A steelman replies to the opposite stance.',
+              message: "you can't steelman your own side.",
               cause: new Error('steelman_requires_opposite_stance'),
             });
           }

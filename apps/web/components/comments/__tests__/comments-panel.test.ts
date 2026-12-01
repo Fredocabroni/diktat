@@ -118,6 +118,19 @@ describe('CommentsPanel — source invariants', () => {
     );
   });
 
+  it('steelman UI copy follows the lowercase direct-voice guide', () => {
+    // Checkbox label.
+    expect(SRC).toContain('steelman: make their best case first');
+    // Badge tooltip.
+    expect(SRC).toContain("made the other side's best case first");
+    // UI error branches.
+    expect(SRC).toContain('steelman is for replies to the other side.');
+    expect(SRC).toContain('you can only steelman a reply.');
+    // Dead copy must be gone.
+    expect(SRC).not.toContain("restate the other side's best case first");
+    expect(SRC).not.toContain('only applies to replies');
+  });
+
   it('sort switch triggers a refetch via useInfiniteQuery dependency on sort', () => {
     // The list query is keyed on { topicId, sort } — React Query
     // refetches when the key changes.

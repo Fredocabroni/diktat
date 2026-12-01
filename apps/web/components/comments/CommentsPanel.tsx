@@ -227,10 +227,10 @@ function Composer({ topicId, parentId, onPosted, onCancel }: ComposerProps): Rea
         setErrorMsg('slow down. try again in a minute.');
       } else if (lower.includes('lock in')) {
         setErrorMsg('lock in a vote to comment');
-      } else if (lower.includes('steelman replies to the opposite stance')) {
-        setErrorMsg('steelman is for replies to the opposite stance.');
-      } else if (lower.includes('steelman must reply')) {
-        setErrorMsg('steelman only applies to replies.');
+      } else if (lower.includes('your own side')) {
+        setErrorMsg('steelman is for replies to the other side.');
+      } else if (lower.includes('only steelman a reply')) {
+        setErrorMsg('you can only steelman a reply.');
       } else {
         setErrorMsg("couldn't post. try again.");
       }
@@ -266,7 +266,7 @@ function Composer({ topicId, parentId, onPosted, onCancel }: ComposerProps): Rea
             onChange={(e) => setSteelman(e.target.checked)}
             disabled={create.isPending}
           />
-          <span>steelman — restate the other side's best case first</span>
+          <span>steelman: make their best case first</span>
         </label>
       ) : null}
       <div className="flex items-center justify-between gap-2 text-xs text-text-tertiary">
@@ -731,7 +731,7 @@ function SteelmanLabel(): React.JSX.Element {
   return (
     <span
       data-component="CommentsPanel.SteelmanLabel"
-      title="restates the other side's best case first"
+      title="made the other side's best case first"
       className="rounded-full border border-ink-300 bg-surface-raised px-2 py-0.5 text-[10px] uppercase tracking-wide text-text-tertiary"
     >
       steelman

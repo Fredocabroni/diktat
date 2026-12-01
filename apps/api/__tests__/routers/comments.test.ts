@@ -29,6 +29,11 @@ interface CommentsDbOpts {
   readonly commentsSelects?: SelectStub[];
   // from('comment_likes') select (the likedByMe lookup).
   readonly commentLikesSelects?: SelectStub[];
+  // Each chained .or(...) call per from('comments') select is pushed
+  // into `recordedOrs` so pagination tests can assert the compound
+  // keyset predicate the steelmen sort emits.
+  readonly recordedOrs?: string[];
+  readonly recordedOrders?: Array<{ col: string; ascending: boolean }>;
 }
 
 function commentsDb(opts: CommentsDbOpts = {}): Context['db'] {
@@ -36,7 +41,7 @@ function commentsDb(opts: CommentsDbOpts = {}): Context['db'] {
   const commentLikesSelects = [...(opts.commentLikesSelects ?? [])];
 
   function selectableFrom(queue: SelectStub[], table: string): unknown {
-    // The router chains .select().eq().is()/.in()/.order()/.limit()/.gt()/.lt() off from(...).
+    // The router chains .select().eq().is()/.in()/.order()/.limit()/.gt()/.lt()/.or() off from(...).
     // Each chain terminates as a thenable that resolves to the stub.
     function build(): unknown {
       const stub = queue.shift();
@@ -45,9 +50,21 @@ function commentsDb(opts: CommentsDbOpts = {}): Context['db'] {
       }
       const chain: Record<string, unknown> = {};
       const passthrough = (): unknown => chain;
-      for (const m of ['eq', 'is', 'in', 'order', 'limit', 'gt', 'lt']) {
+      for (const m of ['eq', 'is', 'in', 'limit', 'gt', 'lt']) {
         chain[m] = passthrough;
       }
+      chain.order = (col: string, args?: { ascending?: boolean }): unknown => {
+        if (table === 'comments' && opts.recordedOrders) {
+          opts.recordedOrders.push({ col, ascending: args?.ascending !== false });
+        }
+        return chain;
+      };
+      chain.or = (expr: string): unknown => {
+        if (table === 'comments' && opts.recordedOrs) {
+          opts.recordedOrs.push(expr);
+        }
+        return chain;
+      };
       chain.then = (
         onf: (v: { data: unknown; error: unknown }) => unknown,
         onr: (e: unknown) => unknown,
@@ -430,6 +447,229 @@ describe('comments.list', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Steelmen sort — compound keyset pagination across the
+// has_steelman_reply=true → false boundary.
+//
+// The sort order is (has_steelman_reply desc, created_at desc, id desc).
+// A cursor keyed on created_at alone cannot distinguish rows that
+// straddle the hsr boundary or share a created_at timestamp — so the
+// server emits a compound JSON cursor and the next page's filter must
+// be a compound keyset predicate matching the order above.
+//
+// These tests stub three "pages" of six total rows arranged to force
+// the boundary crossing on page 2:
+//   p1: [TT1, TT2]         (both hsr=true)   emit next=(true, …, TT2.id)
+//   p2: [TT3, FF1]         (true→false)      emit next=(false, …, FF1.id)
+//   p3: [FF2]              (hsr=false)       no more
+// ---------------------------------------------------------------------------
+
+describe('comments.list — steelmen pagination (compound keyset)', () => {
+  function makeRow(
+    id: string,
+    hsr: boolean,
+    createdAt: string,
+  ): typeof OK_ROW & {
+    readonly reply_count: number;
+    readonly steelman: boolean;
+    readonly has_steelman_reply: boolean;
+  } {
+    return {
+      ...OK_ROW,
+      id,
+      parent_id: null,
+      reply_count: 0,
+      steelman: false,
+      has_steelman_reply: hsr,
+      created_at: createdAt,
+    };
+  }
+
+  const TT1 = makeRow('00000000-0000-4000-8000-00000000aa01', true, '2026-11-20T10:00:03.000Z');
+  const TT2 = makeRow('00000000-0000-4000-8000-00000000aa02', true, '2026-11-20T10:00:02.000Z');
+  const TT3 = makeRow('00000000-0000-4000-8000-00000000aa03', true, '2026-11-20T10:00:01.000Z');
+  const FF1 = makeRow('00000000-0000-4000-8000-00000000bb01', false, '2026-11-20T10:00:00.000Z');
+  const FF2 = makeRow('00000000-0000-4000-8000-00000000bb02', false, '2026-11-19T10:00:00.000Z');
+
+  it('emits a compound JSON nextCursor and applies the boundary-crossing predicate on the next page', async () => {
+    // Page 1: 2 hsr=true rows plus a sentinel to trip hasMore (any extra).
+    const page1Rows = [TT1, TT2, TT3]; // 3 > LIST_PAGE_SIZE (2 in test)? No — LIST_PAGE_SIZE is 20.
+    // The router uses LIST_PAGE_SIZE + 1 = 21 as .limit. With fewer than 21 rows no hasMore, no cursor.
+    // Pad the stub to force hasMore by returning 21 rows.
+    const pad: (typeof OK_ROW)[] = Array.from({ length: 18 }, (_, i) => ({
+      ...TT1,
+      id: `00000000-0000-4000-8000-0000000cc${String(i).padStart(3, '0')}`,
+      created_at: new Date(Date.parse(TT1.created_at) + i * 1000).toISOString(),
+    }));
+    // Shape: [...pad(18, hsr=true, decreasing created_at), TT1, TT2, TT3]
+    // The last page row is TT3 (the 20th), LIST_PAGE_SIZE+1 = 21 rows total,
+    // hasMore = true.
+    const stubRows = [...pad, TT1, TT2, TT3];
+    void page1Rows;
+
+    const ors: string[] = [];
+    const orders: Array<{ col: string; ascending: boolean }> = [];
+    const db = commentsDb({
+      commentsSelects: [{ data: stubRows }],
+      commentLikesSelects: [{ data: [] }],
+      recordedOrs: ors,
+      recordedOrders: orders,
+    });
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    const r1 = await caller.comments.list({ topicId: TOPIC_ID, sort: 'steelmen' });
+    expect(r1.items).toHaveLength(20);
+    // Last row on the page is the 20th stub row = TT2 in our shape above.
+    // hasMore=true because stubRows.length (21) > LIST_PAGE_SIZE (20).
+    expect(r1.nextCursor).not.toBeNull();
+    // nextCursor is JSON-shaped.
+    const parsed = JSON.parse(r1.nextCursor!) as {
+      hsr: boolean;
+      createdAt: string;
+      id: string;
+    };
+    expect(parsed).toMatchObject({ hsr: true });
+    expect(typeof parsed.createdAt).toBe('string');
+    expect(typeof parsed.id).toBe('string');
+
+    // Order calls on the page-1 query: hsr desc, created_at desc, id desc.
+    expect(orders).toEqual([
+      { col: 'has_steelman_reply', ascending: false },
+      { col: 'created_at', ascending: false },
+      { col: 'id', ascending: false },
+    ]);
+    // No `.or()` call on page 1 — no cursor yet.
+    expect(ors).toHaveLength(0);
+  });
+
+  it('with cursor.hsr=true, the page-2 predicate includes the hsr=false disjunct (crosses the boundary)', async () => {
+    const ors: string[] = [];
+    const db = commentsDb({
+      commentsSelects: [{ data: [TT3, FF1, FF2] }, { data: [] }],
+      commentLikesSelects: [{ data: [] }],
+      recordedOrs: ors,
+    });
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    const cursor = JSON.stringify({
+      hsr: true,
+      createdAt: TT2.created_at,
+      id: TT2.id,
+    });
+    await caller.comments.list({ topicId: TOPIC_ID, sort: 'steelmen', cursor });
+    // One .or() call capturing the compound predicate.
+    expect(ors).toHaveLength(1);
+    const expr = ors[0]!;
+    expect(expr).toContain('has_steelman_reply.eq.false');
+    expect(expr).toContain('has_steelman_reply.eq.true');
+    expect(expr).toContain(`created_at.lt.${TT2.created_at}`);
+    expect(expr).toContain(`and(created_at.eq.${TT2.created_at},id.lt.${TT2.id})`);
+  });
+
+  it('with cursor.hsr=false, the page-3 predicate is hsr=false AND (created_at, id) < cursor — no true-side rows', async () => {
+    const ors: string[] = [];
+    const db = commentsDb({
+      commentsSelects: [{ data: [FF2] }, { data: [] }],
+      commentLikesSelects: [{ data: [] }],
+      recordedOrs: ors,
+    });
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    const cursor = JSON.stringify({
+      hsr: false,
+      createdAt: FF1.created_at,
+      id: FF1.id,
+    });
+    await caller.comments.list({ topicId: TOPIC_ID, sort: 'steelmen', cursor });
+    expect(ors).toHaveLength(1);
+    const expr = ors[0]!;
+    // Must NOT suggest any hsr=true rows could surface here.
+    expect(expr).not.toContain('has_steelman_reply.eq.true');
+    expect(expr).toContain(`created_at.lt.${FF1.created_at}`);
+    expect(expr).toContain(`and(created_at.eq.${FF1.created_at},id.lt.${FF1.id})`);
+  });
+
+  it('rejects a cursor with a future createdAt (either plain or compound)', async () => {
+    const db = commentsDb({});
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    const future = new Date(Date.now() + 1000 * 60 * 60).toISOString();
+    await expect(
+      caller.comments.list({
+        topicId: TOPIC_ID,
+        sort: 'steelmen',
+        cursor: JSON.stringify({ hsr: true, createdAt: future, id: TT1.id }),
+      }),
+    ).rejects.toBeInstanceOf(TRPCError);
+  });
+
+  it('rejects a cursor whose id is not a strict UUID (PostgREST .or() DSL hygiene)', async () => {
+    // A loose string would let an authenticated caller smuggle commas /
+    // nested PostgREST operators through the cursor and reshape the
+    // keyset predicate. RLS + topic-pin bound the blast radius, but
+    // belt-and-braces: reject non-UUID ids at the edge.
+    const db = commentsDb({});
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    const malicious = JSON.stringify({
+      hsr: true,
+      createdAt: '2026-11-20T10:00:00.000Z',
+      id: `${TT1.id},stance.eq.agree`,
+    });
+    await expect(
+      caller.comments.list({ topicId: TOPIC_ID, sort: 'steelmen', cursor: malicious }),
+    ).rejects.toBeInstanceOf(TRPCError);
+  });
+
+  it('rejects a cursor whose createdAt is not a strict ISO-8601 datetime', async () => {
+    const db = commentsDb({});
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    const loose = JSON.stringify({
+      hsr: true,
+      // JS Date.parse accepts this; the strict ISO regex does not.
+      createdAt: '2026-11-20,junk',
+      id: TT1.id,
+    });
+    await expect(
+      caller.comments.list({ topicId: TOPIC_ID, sort: 'steelmen', cursor: loose }),
+    ).rejects.toBeInstanceOf(TRPCError);
+  });
+});
+
+describe('comments.create — steelman error mapping', () => {
+  it("maps P0001 'steelman_requires_parent' → BAD_REQUEST with the user-facing message", async () => {
+    const db = commentsDb({
+      createRpc: {
+        data: null,
+        error: { code: 'P0001', message: 'comments: steelman_requires_parent' },
+      },
+    });
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    await expect(
+      caller.comments.create({ topicId: TOPIC_ID, body: 'x', steelman: true }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      message: 'you can only steelman a reply.',
+    });
+  });
+
+  it("maps P0001 'steelman_requires_opposite_stance' → BAD_REQUEST with the user-facing message", async () => {
+    const db = commentsDb({
+      createRpc: {
+        data: null,
+        error: { code: 'P0001', message: 'comments: steelman_requires_opposite_stance' },
+      },
+    });
+    const caller = appRouter.createCaller(makeCtx({ db, redis: fakeRedis() }));
+    await expect(
+      caller.comments.create({
+        topicId: TOPIC_ID,
+        parentId: PARENT_ID,
+        body: 'x',
+        steelman: true,
+      }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      message: "you can't steelman your own side.",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Source-level pins. The schema + API surface carries structural
 // invariants the runtime tests above cannot easily reach (Zod shape,
 // SQL function wiring, RLS predicate shape). Pin them so a refactor
@@ -601,9 +841,11 @@ describe('comments migration — SQL invariants', () => {
     // appear inside the else (top) branch of the sort switch. Pin the
     // branch structure so a future edit can't move the filter into
     // the `new` branch (which would hide reply tombstones and break
-    // "replies stay").
+    // "replies stay"). Anchor on the steelmen-branch terminator so
+    // inner nested `else` blocks (e.g. the cursor.hsr fork) don't
+    // false-match.
     const topBranch = ROUTER_SRC.match(
-      /if \(input\.sort === 'new'\)[\s\S]*?\} else \{([\s\S]*?)\}\n/,
+      /else if \(input\.sort === 'steelmen'\)[\s\S]*?^\s{6}\} else \{([\s\S]*?)^\s{6}\}\n/m,
     );
     expect(topBranch).not.toBeNull();
     expect(topBranch![1]!).toMatch(/\.is\('deleted_at',\s*null\)/);

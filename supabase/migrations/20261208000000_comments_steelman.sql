@@ -16,14 +16,17 @@
 --     steelman). Defence in depth below the RPC's P0001 check.
 --   * create trigger comments_steelman_parent_mark_after: on INSERT of a
 --     steelman reply, stamp the parent's has_steelman_reply = true.
+--     The function is revoked from public + anon — it is only ever
+--     invoked by the trigger (same owner), direct callers get nothing.
 --   * drop the 3-arg public.create_comment(uuid, uuid, text);
 --     create a 4-arg variant public.create_comment(uuid, uuid, text, boolean)
 --     that is byte-for-byte the 20261202000000 body except:
 --       - new p_steelman boolean default false argument
 --       - when p_steelman = true: require a parent (P0001
 --         'comments: steelman_requires_parent') and the parent's
---         stance must differ from the caller's (P0001
---         'comments: steelman_requires_opposite_stance').
+--         stance must be non-null AND differ from the caller's
+--         (P0001 'comments: steelman_requires_opposite_stance').
+--         A null parent stance fails closed — we can't prove opposite.
 --       - insert carries the steelman value.
 --   * Grants on the new signature mirror the prior function:
 --     revoke from public/anon, grant execute to authenticated and
@@ -93,6 +96,8 @@ begin
   return new;
 end;
 $$;
+
+revoke all on function public.comments_steelman_parent_mark() from public, anon;
 
 create trigger comments_steelman_parent_mark_after
   after insert on public.comments
@@ -193,13 +198,15 @@ begin
 
   -- Steelman gates. Must be a reply; parent stance must be opposite
   -- the caller's stance. The caller's stance was already resolved
-  -- from opinion_shifts above (v_stance).
+  -- from opinion_shifts above (v_stance). A null parent stance
+  -- (parent author never locked, legacy row) fails closed — we cannot
+  -- prove opposite, so refuse.
   if p_steelman = true then
     if p_parent_id is null then
       raise exception 'comments: steelman_requires_parent'
         using errcode = 'P0001';
     end if;
-    if v_parent_stance = v_stance then
+    if v_parent_stance is null or v_parent_stance = v_stance then
       raise exception 'comments: steelman_requires_opposite_stance'
         using errcode = 'P0001';
     end if;
