@@ -26,9 +26,11 @@
 -- Down:
 --   select cron.unschedule('orphan_battle_reaper_poll');
 --
--- Timestamp 20261211000000 — strictly greater than the latest local
--- migration (20261210000000_operators) and the prod max at time of
--- writing (20261207000000).
+-- Timestamp 20261211000000 — strictly greater than the latest
+-- migration on main at time of writing (20261207000000). The
+-- sibling operators migration (20261210000000) is on its own
+-- feature branch (#356) and merges independently; if it lands
+-- first this still sorts cleanly after it.
 
 begin;
 
