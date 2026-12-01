@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { getOperatorIds, isOperator } from '../../lib/operators';
+import { getOperatorIds, isOperator, isOperatorAllowed } from '../../lib/operators';
+
+type RpcStub = { ok?: boolean; error?: boolean };
+function stubClient({ ok, error }: RpcStub) {
+  return {
+    rpc: (_fn: 'is_operator') =>
+      Promise.resolve(
+        error ? { data: null, error: { message: 'x' } } : { data: !!ok, error: null },
+      ),
+  };
+}
 
 const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
@@ -56,5 +66,46 @@ describe('isOperator', () => {
 
   it('false when the env is unset', () => {
     expect(isOperator(A)).toBe(false);
+  });
+});
+
+describe('isOperatorAllowed', () => {
+  it('false for null/undefined/empty — never hits the rpc', async () => {
+    let called = false;
+    const client = {
+      rpc: (_fn: 'is_operator') => {
+        called = true;
+        return Promise.resolve({ data: true, error: null });
+      },
+    };
+    expect(await isOperatorAllowed(client, null)).toBe(false);
+    expect(await isOperatorAllowed(client, undefined)).toBe(false);
+    expect(await isOperatorAllowed(client, '')).toBe(false);
+    expect(called).toBe(false);
+  });
+
+  it('true via env — short-circuits the rpc', async () => {
+    process.env.OPERATOR_USER_IDS = A;
+    let called = false;
+    const client = {
+      rpc: (_fn: 'is_operator') => {
+        called = true;
+        return Promise.resolve({ data: false, error: null });
+      },
+    };
+    expect(await isOperatorAllowed(client, A)).toBe(true);
+    expect(called).toBe(false);
+  });
+
+  it('true via rpc when env is unset', async () => {
+    expect(await isOperatorAllowed(stubClient({ ok: true }), A)).toBe(true);
+  });
+
+  it('false when env misses and rpc returns false', async () => {
+    expect(await isOperatorAllowed(stubClient({ ok: false }), A)).toBe(false);
+  });
+
+  it('false (fail-closed) when the rpc errors', async () => {
+    expect(await isOperatorAllowed(stubClient({ error: true }), A)).toBe(false);
   });
 });

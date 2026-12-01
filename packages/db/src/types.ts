@@ -1105,6 +1105,29 @@ export type Database = {
         }
         Relationships: []
       }
+      operators: {
+        Row: {
+          created_at: string
+          user_id: string
+        }
+        Insert: {
+          created_at?: string
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "operators_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: true
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       opinion_shifts: {
         Row: {
           after_position: number
@@ -2094,6 +2117,7 @@ export type Database = {
         Args: { p_battle_id: string }
         Returns: boolean
       }
+      is_operator: { Args: never; Returns: boolean }
       is_self: { Args: { target_user_id: string }; Returns: boolean }
       pick_drop_eligible_candidates: {
         Args: { p_commentary_as_drop_candidate?: boolean }

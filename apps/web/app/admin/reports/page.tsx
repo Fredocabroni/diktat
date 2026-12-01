@@ -1,15 +1,17 @@
 import { notFound } from 'next/navigation';
 
-import { isOperator } from '../../../lib/operators';
+import { isOperatorAllowed } from '../../../lib/operators';
 import { getServerSupabaseClient } from '../../../lib/supabase/server';
 import { getServiceRoleSupabaseClient } from '../../../lib/supabase/service';
 import { dismissReport, hideComment, banFromCommenting } from './actions';
 
 // /admin/reports — operator-only triage surface.
 //
-// Gate: the authed user id must appear in OPERATOR_USER_IDS. A miss
-// returns 404, deliberately indistinguishable from an unknown route so
-// the surface is invisible to probes.
+// Gate: the authed user id must either be in public.operators (checked
+// via the is_operator() RPC under the caller's JWT) or in the
+// OPERATOR_USER_IDS env allowlist. A miss returns 404, deliberately
+// indistinguishable from an unknown route so the surface is invisible
+// to probes.
 //
 // The page loads up to 50 open reports via the service-role client
 // (public.reports has RLS deny-by-default) and renders three forms per
@@ -33,7 +35,7 @@ export default async function AdminReportsPage() {
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (!isOperator(user?.id)) notFound();
+  if (!(await isOperatorAllowed(supabase, user?.id))) notFound();
 
   const admin = getServiceRoleSupabaseClient();
   const { data, error } = await admin
