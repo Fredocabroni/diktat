@@ -51,6 +51,22 @@ export async function isOperatorAllowed(
   if (!userId) return false;
   if (isOperatorByEnv(userId)) return true;
   const { data, error } = await supabase.rpc('is_operator');
-  if (error) return false;
+  if (error) {
+    // Fail-closed, but surface the RPC error so a prod lockout
+    // (DB unreachable, migration not applied, etc.) is diagnosable
+    // without a redeploy. Deliberately omits the user id — the gate
+    // runs on every admin page hit and the id is PII we don't need
+    // in log aggregation to debug the DB path.
+    console.error(
+      JSON.stringify({
+        event: 'operators.is_operator_rpc_failed',
+        message:
+          typeof error === 'object' && error !== null && 'message' in error
+            ? String((error as { message: unknown }).message)
+            : 'unknown',
+      }),
+    );
+    return false;
+  }
   return data === true;
 }
