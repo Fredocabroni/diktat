@@ -410,11 +410,13 @@ export type Database = {
           created_at: string
           deleted_at: string | null
           handle: string
+          has_steelman_reply: boolean
           id: string
           like_count: number
           parent_id: string | null
           reply_count: number
           stance: string
+          steelman: boolean
           topic_id: string
           updated_at: string
           user_id: string
@@ -424,11 +426,13 @@ export type Database = {
           created_at?: string
           deleted_at?: string | null
           handle: string
+          has_steelman_reply?: boolean
           id?: string
           like_count?: number
           parent_id?: string | null
           reply_count?: number
           stance: string
+          steelman?: boolean
           topic_id: string
           updated_at?: string
           user_id: string
@@ -438,11 +442,13 @@ export type Database = {
           created_at?: string
           deleted_at?: string | null
           handle?: string
+          has_steelman_reply?: boolean
           id?: string
           like_count?: number
           parent_id?: string | null
           reply_count?: number
           stance?: string
+          steelman?: boolean
           topic_id?: string
           updated_at?: string
           user_id?: string
@@ -2010,17 +2016,24 @@ export type Database = {
       }
       complete_onboarding: { Args: never; Returns: string }
       create_comment: {
-        Args: { p_topic_id: string; p_parent_id: string | null; p_body: string }
+        Args: {
+          p_topic_id: string
+          p_parent_id: string | null
+          p_body: string
+          p_steelman?: boolean
+        }
         Returns: {
           body: string
           created_at: string
           deleted_at: string | null
           handle: string
+          has_steelman_reply: boolean
           id: string
           like_count: number
           parent_id: string | null
           reply_count: number
           stance: string
+          steelman: boolean
           topic_id: string
           updated_at: string
           user_id: string
@@ -2041,11 +2054,13 @@ export type Database = {
           created_at: string
           deleted_at: string | null
           handle: string
+          has_steelman_reply: boolean
           id: string
           like_count: number
           parent_id: string | null
           reply_count: number
           stance: string
+          steelman: boolean
           topic_id: string
           updated_at: string
           user_id: string

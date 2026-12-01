@@ -28,7 +28,13 @@ import { ReportButton } from '../report/ReportButton';
 
 const BODY_MAX = 500;
 
-type Sort = 'top' | 'new';
+type Sort = 'top' | 'new' | 'steelmen';
+
+const SORT_LABEL: Record<Sort, string> = {
+  top: 'top',
+  new: 'new',
+  steelmen: 'steelmen first',
+};
 
 export interface CommentsPanelProps {
   readonly topicId: string;
@@ -160,7 +166,7 @@ function SortToggle({
       data-component="CommentsPanel.SortToggle"
       className="flex gap-2 text-xs"
     >
-      {(['top', 'new'] as const).map((s) => {
+      {(['top', 'new', 'steelmen'] as const).map((s) => {
         const active = s === sort;
         return (
           <button
@@ -173,7 +179,7 @@ function SortToggle({
               active ? 'border-brand-accent text-brand-accent' : 'border-ink-300 text-text-tertiary'
             }`}
           >
-            {s}
+            {SORT_LABEL[s]}
           </button>
         );
       })}
@@ -195,6 +201,7 @@ interface ComposerProps {
 
 function Composer({ topicId, parentId, onPosted, onCancel }: ComposerProps): React.JSX.Element {
   const [body, setBody] = useState('');
+  const [steelman, setSteelman] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const create = trpc.comments.create.useMutation();
   const trimmed = body.trim();
@@ -205,8 +212,9 @@ function Composer({ topicId, parentId, onPosted, onCancel }: ComposerProps): Rea
     if (!canPost) return;
     setErrorMsg(null);
     try {
-      await create.mutateAsync({ topicId, parentId, body: trimmed });
+      await create.mutateAsync({ topicId, parentId, body: trimmed, steelman });
       setBody('');
+      setSteelman(false);
       onPosted();
       onCancel?.();
     } catch (err) {
@@ -214,10 +222,15 @@ function Composer({ topicId, parentId, onPosted, onCancel }: ComposerProps): Rea
       // server wires every error path to a static tRPC message so we
       // don't echo raw PG text here either.
       const msg = err instanceof Error ? err.message : '';
-      if (msg.toLowerCase().includes('too many')) {
+      const lower = msg.toLowerCase();
+      if (lower.includes('too many')) {
         setErrorMsg('slow down. try again in a minute.');
-      } else if (msg.toLowerCase().includes('lock in')) {
+      } else if (lower.includes('lock in')) {
         setErrorMsg('lock in a vote to comment');
+      } else if (lower.includes('your own side')) {
+        setErrorMsg('steelman is for replies to the other side.');
+      } else if (lower.includes('only steelman a reply')) {
+        setErrorMsg('you can only steelman a reply.');
       } else {
         setErrorMsg("couldn't post. try again.");
       }
@@ -242,6 +255,20 @@ function Composer({ topicId, parentId, onPosted, onCancel }: ComposerProps): Rea
         maxLength={BODY_MAX + 50}
         className="rounded-xl border border-ink-300 bg-surface-raised px-3 py-2 text-sm text-text-primary"
       />
+      {parentId ? (
+        <label
+          data-component="CommentsPanel.SteelmanToggle"
+          className="flex items-center gap-2 text-xs text-text-tertiary"
+        >
+          <input
+            type="checkbox"
+            checked={steelman}
+            onChange={(e) => setSteelman(e.target.checked)}
+            disabled={create.isPending}
+          />
+          <span>steelman: make their best case first</span>
+        </label>
+      ) : null}
       <div className="flex items-center justify-between gap-2 text-xs text-text-tertiary">
         <span data-component="CommentsPanel.Counter" data-over={over}>
           {body.length}/{BODY_MAX}
@@ -292,6 +319,7 @@ interface ListItem {
   readonly likeCount: number;
   readonly likedByMe: boolean;
   readonly isMine: boolean;
+  readonly steelman?: boolean;
   readonly replies?: ReadonlyArray<ListItem>;
   readonly replyCount?: number;
 }
@@ -384,6 +412,7 @@ function CommentRow({
       <header className="flex items-center gap-2 text-xs text-text-tertiary">
         <span className="font-medium text-text-secondary">{comment.handle}</span>
         <StanceChip stance={comment.stance} />
+        {comment.steelman ? <SteelmanLabel /> : null}
         <RelativeTime iso={comment.createdAt} />
         <div className="ml-auto">
           <OverflowMenu
@@ -559,6 +588,7 @@ function ReplyRow({
       <header className="flex items-center gap-2 text-xs text-text-tertiary">
         <span className="font-medium text-text-secondary">{reply.handle}</span>
         <StanceChip stance={reply.stance} />
+        {reply.steelman ? <SteelmanLabel /> : null}
         <RelativeTime iso={reply.createdAt} />
         <div className="ml-auto">
           <OverflowMenu
@@ -693,6 +723,18 @@ function StanceChip({ stance }: { readonly stance: 'agree' | 'disagree' }): Reac
       className="rounded-full border border-ink-300 bg-surface-raised px-2 py-0.5 text-[10px] uppercase tracking-wide text-text-tertiary"
     >
       {label}
+    </span>
+  );
+}
+
+function SteelmanLabel(): React.JSX.Element {
+  return (
+    <span
+      data-component="CommentsPanel.SteelmanLabel"
+      title="made the other side's best case first"
+      className="rounded-full border border-ink-300 bg-surface-raised px-2 py-0.5 text-[10px] uppercase tracking-wide text-text-tertiary"
+    >
+      steelman
     </span>
   );
 }
