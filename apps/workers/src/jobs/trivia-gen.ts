@@ -81,6 +81,72 @@ const GENERATOR_USD_PER_QUESTION = 0.005;
 const VERIFIER_USD_PER_QUESTION = 0.003;
 const VERIFY_CONFIDENCE_FLOOR = 0.75;
 
+// Primary-source host allowlist for the generator prompt.
+//
+// Keep narrow. Anything not on this list has a high chance of failing
+// the HEAD liveness gate or the verifier's source-substantiation check
+// — the generator has historically wandered off to secondary hosts
+// (`supreme.justia.com` instead of the primary `supremecourt.gov`) and
+// dead `.gov` subdomains. Listed host tokens must match the URL host
+// exactly or as a suffix (`www.` stripped).
+export const TRIVIA_SOURCE_HOST_ALLOWLIST: readonly string[] = [
+  'congress.gov',
+  'constitution.congress.gov',
+  'supremecourt.gov',
+  'whitehouse.gov',
+  'govinfo.gov',
+  'fec.gov',
+  'census.gov',
+  'bls.gov',
+  'cbo.gov',
+  'gao.gov',
+  'crsreports.congress.gov',
+  'federalreserve.gov',
+  'fred.stlouisfed.org',
+  'treasury.gov',
+  'justice.gov',
+  'state.gov',
+  'defense.gov',
+  'cdc.gov',
+  'nih.gov',
+  'ssa.gov',
+  'uscourts.gov',
+  'oyez.org',
+  'ballotpedia.org',
+  'opensecrets.org',
+  'govtrack.us',
+  'c-span.org',
+];
+
+// Category-specific precision rules folded into the generator system
+// prompt. `defense_budget` is here because of the Phase 3.5 finding —
+// the model conflated "requested" / "enacted" / "authorized" figures
+// across the same fiscal year and the verifier passed about half of
+// them. See CLAUDE.md "Deferred / Known issues · Generator source
+// quality".
+export const TRIVIA_CATEGORY_PRECISION_RULES: Readonly<Record<string, string>> = {
+  defense_budget:
+    'For defense_budget: pin each dollar figure to one of {requested, authorized, enacted} AND one fiscal year AND one funding bill (NDAA authorization vs. DoD appropriations). Never ask about "the defense budget" without those qualifiers — the three figures diverge by tens of billions in the same year.',
+};
+
+export function buildGeneratorSystemPrompt(
+  category: string,
+  difficultyBand: readonly [number, number],
+): string {
+  const [minDiff, maxDiff] = difficultyBand;
+  const hostList = TRIVIA_SOURCE_HOST_ALLOWLIST.join(', ');
+  const precisionRule = TRIVIA_CATEGORY_PRECISION_RULES[category];
+  const precisionLine = precisionRule ? ` ${precisionRule}` : '';
+  return (
+    `You are a Diktat trivia generator. Produce political-civics trivia questions sourced from primary sources only (no MSM as truth source). ` +
+    `Each question must have exactly 4 choices, one correct, difficulty between ${minDiff} and ${maxDiff} on a 1-10 scale. ` +
+    `The source_url host MUST be one of this allowlist (exact match, or 'www.' stripped): ${hostList}. ` +
+    `Prefer the issuing primary (e.g. supremecourt.gov over secondary mirrors; congress.gov over news summaries). ` +
+    `The source must directly substantiate the correct answer at a URL that returns live content today.` +
+    precisionLine
+  );
+}
+
 /**
  * Generate, verify, and persist a batch of trivia questions for one
  * category + difficulty band. Idempotent at the AI level (each call
@@ -99,7 +165,6 @@ export async function runTriviaGen(
     perplexityAvailable: false,
   };
 
-  const [minDiff, maxDiff] = input.difficultyBand;
   const projectedGenerator = GENERATOR_USD_PER_QUESTION * input.count;
 
   logger.info({
@@ -109,7 +174,7 @@ export async function runTriviaGen(
     difficultyBand: input.difficultyBand,
   });
 
-  const generatorSystem = `You are a Diktat trivia generator. Produce political-civics trivia questions sourced from primary sources only (no MSM as truth source). Each question must have exactly 4 choices, one correct, difficulty between ${minDiff} and ${maxDiff} on a 1-10 scale, and a real primary-source URL on .gov, .org govtrack/ballotpedia/opensecrets, c-span.org, or fred.stlouisfed.org. The source must directly substantiate the correct answer.`;
+  const generatorSystem = buildGeneratorSystemPrompt(input.category, input.difficultyBand);
   const generatorUser = `Generate exactly ${input.count} trivia questions in the "${input.category}" category. Return JSON matching the schema {"questions":[{"prompt","choices","correct_index","difficulty","source_url","source_label"}]}.`;
 
   let generated: QuestionDraft[];
