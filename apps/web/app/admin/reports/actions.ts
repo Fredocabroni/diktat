@@ -2,23 +2,24 @@
 
 import { revalidatePath } from 'next/cache';
 
-import { isOperator } from '../../../lib/operators';
+import { isOperatorAllowed } from '../../../lib/operators';
 import { getServerSupabaseClient } from '../../../lib/supabase/server';
 import { getServiceRoleSupabaseClient } from '../../../lib/supabase/service';
 
 // Server-action wrappers around the three operator RPCs
 // (admin_dismiss_report / admin_hide_comment / admin_ban_from_commenting).
 //
-// Each action re-checks the OPERATOR_USER_IDS gate before invoking the
-// RPC — the page gate catches the probe, this gate catches a stray form
-// post from a non-operator session.
+// Each action re-checks the operator gate (public.operators via the
+// is_operator() RPC, OR the OPERATOR_USER_IDS env allow) before
+// invoking the service-role RPC — the page gate catches the probe,
+// this gate catches a stray form post from a non-operator session.
 
 async function requireOperatorId(): Promise<string> {
   const supabase = await getServerSupabaseClient();
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (!isOperator(user?.id)) {
+  if (!(await isOperatorAllowed(supabase, user?.id))) {
     throw new Error('not_operator');
   }
   return user!.id;
