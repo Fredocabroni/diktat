@@ -109,9 +109,16 @@ export async function checkAndIncrementSingle(
   limit: number,
   windowSec: number,
   failOpen: boolean,
+  /**
+   * Step size for the atomic INCRBY. Defaults to 1. Callers that want
+   * a single request to register as N (e.g. a tRPC POST batch of N
+   * procedures counted at the Fastify-layer IP floor) pass the batch
+   * size here. Values below 1 are clamped by the Lua script.
+   */
+  incrBy = 1,
 ): Promise<SingleGateResult> {
   try {
-    const raw = await redis.eval(SINGLE_GATE_LUA, [key], [windowSec]);
+    const raw = await redis.eval(SINGLE_GATE_LUA, [key], [windowSec, incrBy]);
     // SINGLE_GATE_LUA returns [cur, ttl]. Accept legacy single-number
     // returns as well (cur only, ttl = window) so a half-deployed
     // helper doesn't crash — bounded by Number.isFinite below.
@@ -682,6 +689,15 @@ export async function checkMutationBurstHook(opts: {
   redis: RedisClient;
   ipCidr: string;
   perMin: number;
+  /**
+   * Batch depth — how many mutations this single request is executing.
+   * A tRPC POST batched over N procedures (`/trpc/a,b,c`) runs N
+   * mutations under one HTTP request; passing N here makes the IP
+   * floor count the batch atomically so a single batched request can
+   * no longer deplete the 10/min floor at 1-per-call. Defaults to 1.
+   * Values below 1 are clamped by the Lua step.
+   */
+  count?: number;
   nowMs?: number;
 }): Promise<SingleGateResult> {
   const now = opts.nowMs ?? Date.now();
@@ -695,6 +711,7 @@ export async function checkMutationBurstHook(opts: {
     opts.perMin,
     MUTATION_WINDOW_SEC,
     /* failOpen */ true,
+    opts.count ?? 1,
   );
   if (result.redisDown) {
     console.warn(

@@ -359,19 +359,18 @@ app.addHook('onRequest', async (request, reply) => {
   // land on the server's 23505 idempotency branch when the budget
   // clears.
   //
-  // Known limitation (CI security-reviewer PR #276 LOW): a batched
-  // POST (`/trpc/proc1,proc2`) counts as a SINGLE increment but
-  // executes N mutations. The per-procedure `mutationLimit`
-  // middleware (ctx.userId-keyed) still fires N times individually,
-  // so the per-user tightening above this floor is NOT bypassed —
-  // only the IP-keyed Fastify floor under-counts. Acceptable pre-
-  // launch; revisit (either count batch depth into the Lua INCR or
-  // reject batched POSTs with 400) before production-scale load.
+  // A tRPC POST batched over N procedures (`/trpc/a,b,c`) now
+  // registers N increments atomically against the IP floor via the
+  // hook's `count` param (SINGLE_GATE_LUA's INCRBY step). Closes the
+  // batch-under-count gap that was tracked as a LOW in CI
+  // security-reviewer PR #276. Per-procedure `mutationLimit`
+  // middleware (ctx.userId-keyed) still fires N times individually.
   if (request.method === 'POST' && procsInBatch.length > 0) {
     const mutResult = await checkMutationBurstHook({
       redis: outerRedis,
       ipCidr,
       perMin: MUTATION_BURST_PER_MIN,
+      count: procsInBatch.length,
     });
     if (!mutResult.allowed) {
       console.warn(

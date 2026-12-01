@@ -65,11 +65,20 @@
 // (Lua only does the atomic INCR+EXPIRE). The TS layer compares the
 // returned counter to the limit. Denied calls increment the counter.
 //
+// ARGV[2] is an optional step: when present and > 1, the script uses
+// INCRBY instead of INCR. Callers that count a batched request as N
+// (e.g. a tRPC batch of N procedures) pass the batch size here so the
+// whole batch registers atomically in one round-trip. Omitting ARGV[2]
+// is the ordinary `INCR by 1` path — fully backward compatible with
+// callers that still pass only [windowSec].
+//
 // Returns [cur, ttlSec] so the TS layer can stamp an accurate
 // Retry-After header on deny.
 export const SINGLE_GATE_LUA = `
-local cur = redis.call('INCR', KEYS[1])
-if cur == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+local step = tonumber(ARGV[2] or '1')
+if step < 1 then step = 1 end
+local cur = redis.call('INCRBY', KEYS[1], step)
+if cur == step then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 local ttl = redis.call('TTL', KEYS[1])
 return {cur, ttl}
 `.trim();
