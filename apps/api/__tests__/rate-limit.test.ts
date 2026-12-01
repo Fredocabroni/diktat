@@ -782,4 +782,43 @@ describe('checkMutationBurstHook (mutation IP-keyed floor)', () => {
     expect(key).not.toContain('__global__');
     expect(key).not.toContain('__auth_session__');
   });
+
+  it('passes count=1 to Lua by default (no batch depth given)', async () => {
+    const redis = fakeRedis();
+    redis.evalReturn = [1, 60];
+    await checkMutationBurstHook({
+      redis: redis as unknown as RedisClient,
+      ipCidr: '198.51.100.0/24',
+      perMin: 10,
+    });
+    expect(redis.evalCalls.length).toBe(1);
+    // ARGV[0] = windowSec, ARGV[1] = incrBy (step). Default step is 1.
+    expect(redis.evalCalls[0]!.args[1]).toBe(1);
+  });
+
+  it('passes count to Lua when provided (a batched POST counts its depth)', async () => {
+    const redis = fakeRedis();
+    redis.evalReturn = [3, 60];
+    await checkMutationBurstHook({
+      redis: redis as unknown as RedisClient,
+      ipCidr: '198.51.100.0/24',
+      perMin: 10,
+      count: 3,
+    });
+    expect(redis.evalCalls[0]!.args[1]).toBe(3);
+  });
+
+  it('a batched POST depleting the IP floor in one call is denied', async () => {
+    const redis = fakeRedis();
+    // perMin=10, batch of 11 — Lua returns cur=11 which is > limit.
+    redis.evalReturn = [11, 60];
+    const r = await checkMutationBurstHook({
+      redis: redis as unknown as RedisClient,
+      ipCidr: '198.51.100.0/24',
+      perMin: 10,
+      count: 11,
+    });
+    expect(r.allowed).toBe(false);
+    expect(r.current).toBe(11);
+  });
 });
