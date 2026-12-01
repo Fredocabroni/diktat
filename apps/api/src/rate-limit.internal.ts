@@ -74,9 +74,16 @@
 //
 // Returns [cur, ttlSec] so the TS layer can stamp an accurate
 // Retry-After header on deny.
+// Upper cap on the INCRBY step so the Lua is self-sufficient: even
+// if a future config widens Fastify's maxParamLength (the current
+// implicit ceiling on `procsInBatch.length`), the attacker-controllable
+// step cannot push a single request past this cap. 64 is well above
+// typical tRPC batch depth (dev and prod observed ≤5) and still small
+// relative to per-minute budgets.
 export const SINGLE_GATE_LUA = `
 local step = tonumber(ARGV[2] or '1')
 if step < 1 then step = 1 end
+if step > 64 then step = 64 end
 local cur = redis.call('INCRBY', KEYS[1], step)
 if cur == step then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 local ttl = redis.call('TTL', KEYS[1])
