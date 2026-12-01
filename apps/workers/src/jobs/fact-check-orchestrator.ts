@@ -25,16 +25,19 @@ import {
   FACT_CHECK_SYSTEM_PROMPT,
   FactCheckResultSchema,
   runHeadCheck,
+  type FactCheckFetchedSource,
   type FactCheckResult,
   type HeadCheckResult,
   type invoke as fabricInvokeType,
   type Provider,
   type ProviderEnv,
+  type RetrievalMode,
   type SourceQuality,
 } from '@diktat/ai-fabric';
 
 import { scrubMessage } from '@diktat/shared/alerts';
 
+import { fetchOgText } from './drop-source-text-fetch.js';
 import type { JobHandler } from './scheduler.js';
 
 /** Projection used for the per-task cap pre-check. Perplexity Sonar
@@ -60,6 +63,12 @@ interface ClaimRow {
   readonly id: string;
   readonly claim_text: string;
   readonly claim_context: string;
+  readonly ref_type: string;
+  readonly ref_id: string | null;
+}
+
+interface TopicSourceRow {
+  readonly primary_source_url: string | null;
 }
 
 export interface FactCheckOrchestratorDeps {
@@ -108,11 +117,13 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
     return;
   }
 
-  // 2. Load claim text + context.
+  // 2. Load claim text + context + ref. `ref_type`/`ref_id` lets step 3
+  //    resolve back to the originating news_topic to fetch the cited
+  //    source text (grounding path — retrieval_mode='fetched').
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const claimRes = (await (deps.supabase as any)
     .from('fact_check_claims')
-    .select('id, claim_text, claim_context')
+    .select('id, claim_text, claim_context, ref_type, ref_id')
     .eq('id', claimId)
     .maybeSingle()) as { data: ClaimRow | null; error: { message: string } | null };
   if (claimRes.error) {
@@ -131,6 +142,18 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
   }
   const claim = claimRes.data;
 
+  // 2b. Fetch the cited source's readable text when the claim is anchored
+  //     to a news_topic. The fetcher is restricted to the news-outlets
+  //     allowlist (news-type only, apex-host, non-opinion path) — a .gov
+  //     primary_source_url or any non-allowlisted host falls through to
+  //     null here and the call proceeds without grounding (same posture
+  //     as before this PR).
+  const fetchedSource: FactCheckFetchedSource | null = await maybeFetchCitedSource(
+    deps,
+    claim,
+    fetchFn,
+  );
+
   // 3. Invoke the fabric. The prompt is the integrity contract.
   const invokeResult = await fabricInvoke({
     task: 'sourced_factcheck',
@@ -138,6 +161,7 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
     user: buildFactCheckUserPrompt({
       claimText: claim.claim_text,
       claimContext: claim.claim_context,
+      fetchedSource: fetchedSource ?? undefined,
     }),
     schema: FactCheckResultSchema,
     env: providerEnv,
@@ -145,7 +169,12 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
     maxTokens: MAX_TOKENS,
   });
   const verdict = invokeResult.output as FactCheckResult;
-  const retrievalMode = providerToRetrievalMode(invokeResult.provider);
+  // When we injected the cited source text into the prompt, the call
+  // is source-grounded regardless of which provider ran it; stamp
+  // 'fetched'. Otherwise fall through to the provider-derived mode
+  // ('perplexity' for Sonar, 'none' for Sonnet-from-memory).
+  const retrievalMode: RetrievalMode =
+    fetchedSource !== null ? 'fetched' : providerToRetrievalMode(invokeResult.provider);
 
   // 4. HEAD-check every returned source URL AND classify by host.
   //    source_quality is server-derived — never trust the model's
@@ -235,6 +264,53 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
 
 function providerToRetrievalMode(provider: Provider): 'none' | 'perplexity' {
   return provider === 'perplexity' ? 'perplexity' : 'none';
+}
+
+/**
+ * Resolve the claim's cited primary source URL and fetch its readable
+ * text via the shared news-outlets fetcher. Returns null when:
+ *   - the claim's ref_type is not 'news_topic' (debate / manual refs
+ *     do not carry a primary_source_url field),
+ *   - the ref row is missing, has no URL, or the URL doesn't pass the
+ *     fetcher's four allowlist gates (apex host, news-type, non-opinion
+ *     path, https-only).
+ * Fetch failures are swallowed; logged for operator visibility. The
+ * caller treats null as "no grounding" and proceeds with the memory /
+ * perplexity path.
+ */
+async function maybeFetchCitedSource(
+  deps: { supabase: unknown; logger: { info: (o: object) => void; warn: (o: object) => void } },
+  claim: ClaimRow,
+  fetchImpl: typeof globalThis.fetch,
+): Promise<FactCheckFetchedSource | null> {
+  if (claim.ref_type !== 'news_topic' || claim.ref_id === null) {
+    return null;
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const topicRes = (await (deps.supabase as any)
+    .from('news_topics')
+    .select('primary_source_url')
+    .eq('id', claim.ref_id)
+    .maybeSingle()) as { data: TopicSourceRow | null; error: { message: string } | null };
+  if (topicRes.error) {
+    deps.logger.warn({
+      event: 'fact_check.topic_source_lookup_failed',
+      claimId: claim.id,
+      refId: claim.ref_id,
+    });
+    return null;
+  }
+  const url = topicRes.data?.primary_source_url ?? null;
+  if (url === null || url.length === 0) return null;
+
+  const fetched = await fetchOgText(fetchImpl, url);
+  deps.logger.info({
+    event: 'fact_check.fetched_source',
+    claimId: claim.id,
+    url,
+    grounded: fetched !== null,
+  });
+  return fetched;
 }
 
 function logHeadOutcome(
