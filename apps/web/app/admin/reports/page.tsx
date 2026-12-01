@@ -43,15 +43,32 @@ export default async function AdminReportsPage() {
     .order('created_at', { ascending: false })
     .limit(50);
   if (error) {
+    // Log the raw error server-side so an operator can diagnose it;
+    // user-visible copy stays generic so a DB error message never
+    // reaches the DOM.
+    console.error(
+      JSON.stringify({
+        event: 'admin.reports.load_failed',
+        message: error.message,
+      }),
+    );
     return (
       <main style={{ padding: 24 }}>
         <h1>Reports</h1>
-        <p>Load failed: {error.message}</p>
+        <p>Something went wrong loading reports. Try again in a minute.</p>
       </main>
     );
   }
 
   const rows = (data ?? []) as ReportRow[];
+  if (rows.length === 0) {
+    return (
+      <main style={{ padding: 24, maxWidth: 960 }}>
+        <h1>Reports</h1>
+        <p>No open reports. Nothing to triage right now.</p>
+      </main>
+    );
+  }
   return (
     <main style={{ padding: 24, maxWidth: 960 }}>
       <h1>Reports</h1>
