@@ -46,8 +46,14 @@ export function ReportButton(props: ReportButtonProps): React.JSX.Element {
       // uncluttered — the confirmation is informational, not a trophy.
       setTimeout(() => setPhase('idle'), 5000);
     } catch (err) {
+      // Never echo raw tRPC / Zod / network err.message into the UI
+      // — the server already maps every expected path to a static
+      // message and anything that reaches here is the shape we don't
+      // want the user to read. Log the real err for a dev tailing a
+      // screenshare.
+      console.error('report.save_failed', err);
       setPhase('error');
-      setErrorMsg(err instanceof Error ? err.message : "Report didn't save. Try again.");
+      setErrorMsg("Report didn't save. Try again.");
     }
   }
 
