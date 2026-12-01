@@ -80,6 +80,17 @@ export default function NotificationsSettingsPage() {
     })();
   }, [me.data?.notification_preferences]);
 
+  // Generic user-facing error copy. The tRPC/network/zod error strings
+  // behind these catches aren't curated for a reader (they say things
+  // like "BAD_REQUEST" or "fetch failed"); showing them raw is noise
+  // at best, a leak at worst. Log the real error to the browser
+  // console so a dev tailing a user's screenshare can still diagnose.
+  const GENERIC_ERROR_COPY = 'That didn’t work. Try again or reload the page.';
+  function handleCatch(event: string, err: unknown): void {
+    console.error(event, err);
+    setError(GENERIC_ERROR_COPY);
+  }
+
   async function handleEnable(): Promise<void> {
     setBusy(true);
     setError(null);
@@ -99,9 +110,7 @@ export default function NotificationsSettingsPage() {
       await utils.user.me.invalidate();
       setState({ kind: 'enabled', prefOn: true });
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'That didn’t work. Try again or reload the page.',
-      );
+      handleCatch('notifications.enable_failed', err);
     } finally {
       setBusy(false);
     }
@@ -115,9 +124,7 @@ export default function NotificationsSettingsPage() {
       await utils.user.me.invalidate();
       setState((prev) => (prev.kind === 'enabled' ? { ...prev, prefOn: nextOn } : prev));
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'That didn’t work. Try again or reload the page.',
-      );
+      handleCatch('notifications.toggle_pref_failed', err);
     } finally {
       setBusy(false);
     }
@@ -133,9 +140,7 @@ export default function NotificationsSettingsPage() {
       }
       setState({ kind: 'idle' });
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'That didn’t work. Try again or reload the page.',
-      );
+      handleCatch('notifications.remove_device_failed', err);
     } finally {
       setBusy(false);
     }
