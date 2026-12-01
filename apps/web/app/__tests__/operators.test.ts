@@ -5,19 +5,13 @@ import { getOperatorIds, isOperator } from '../../lib/operators';
 const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
 const NOT_A_UUID = 'not-a-uuid';
-const DEFAULT_ID = '795d3031-bfe6-47e3-9a35-7e6440122522';
 
 afterEach(() => {
   delete process.env.OPERATOR_USER_IDS;
 });
 
 describe('getOperatorIds', () => {
-  it('returns the checked-in default when the env is unset', () => {
-    expect([...getOperatorIds()]).toEqual([DEFAULT_ID]);
-  });
-
-  it('returns empty when the env is set to an empty string (explicit lockout)', () => {
-    process.env.OPERATOR_USER_IDS = '';
+  it('returns empty when the env is unset', () => {
     expect(getOperatorIds().size).toBe(0);
   });
 
@@ -60,11 +54,7 @@ describe('isOperator', () => {
     expect(isOperator(B)).toBe(false);
   });
 
-  it('false for an arbitrary uuid when the env is unset (default is a different id)', () => {
+  it('false when the env is unset', () => {
     expect(isOperator(A)).toBe(false);
-  });
-
-  it('true for the default id when the env is unset', () => {
-    expect(isOperator(DEFAULT_ID)).toBe(true);
   });
 });
