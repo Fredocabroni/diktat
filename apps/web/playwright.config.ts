@@ -7,6 +7,7 @@
 //
 // Coverage targets (file-per-flow in ./e2e/):
 //   - smoke-peek.spec.ts        — /peek renders one Drop without a session
+//   - a11y.spec.ts              — axe scan of every public (unauth'd) route
 //   - smoke-login.spec.ts       — TODO: email OTP path, see ./e2e/README.md
 //   - smoke-onboarding.spec.ts  — TODO: tribe pick + Drop first-vote
 //   - smoke-comments.spec.ts    — TODO: create / like / delete own comment
@@ -40,6 +41,11 @@ export default defineConfig({
     {
       name: 'smoke-unauthenticated',
       testMatch: /smoke-(peek)\.spec\.ts/,
+      use: { ...devices['Pixel 7'] },
+    },
+    {
+      name: 'a11y-public',
+      testMatch: /a11y\.spec\.ts/,
       use: { ...devices['Pixel 7'] },
     },
     {
