@@ -1,60 +1,53 @@
-// "Look around first" off-ramp from onboarding. CLAUDE.md §
-// "Onboarding 'look around first' off-ramp" + ADDICTION_ARCHITECTURE
-// §10 (autonomy): un-onboarded users can peek at today's Drop in
-// read-only mode before committing to a tribe.
+// "Look around first" off-ramp — public, no session required.
+// CLAUDE.md "Onboarding 'look around first' off-ramp" + ADDICTION_ARCHITECTURE
+// §10 (autonomy): an un-signed-in visitor can see what today's Drop
+// actually is before committing to a tribe. Also the single unauth'd
+// user-facing page for an authed user who hits /peek before/after
+// onboarding.
 //
-// Auth gate: requires sign-in (same posture as the (app) shell). But
-// deliberately does NOT redirect on `onboarded_at IS NULL` — this
-// route IS the pre-onboarding preview. Age gate still applies (18+
-// is a product requirement, not an onboarding step).
+// Data path: public anon-callable SECURITY DEFINER RPC
+// `get_public_peek_drop` (migration 20261212000000). Returns ONLY the
+// question-first fields for today's Drop — no user data, no stance
+// splits, no comments. If an auth cookie happens to be present, the
+// call still works (grant also covers `authenticated`) and the server
+// render is identical: one Drop, read-only, "sign in to vote" CTA.
 
 import { redirect } from 'next/navigation';
 
+import { PeekClient, type PublicPeekDrop } from './PeekClient';
 import { getServerSupabaseClient } from '../../lib/supabase/server';
-import { PeekClient } from './PeekClient';
 
 export const dynamic = 'force-dynamic';
 
-export default async function PeekPage() {
+export default async function PeekPage(): Promise<React.JSX.Element> {
   const supabase = await getServerSupabaseClient();
+
+  // If the caller IS signed in AND fully onboarded, send them home —
+  // /peek is for the pre-onboarding preview, not a permanent off-ramp.
+  // We do NOT redirect on just being signed in: a signed-in user who
+  // hasn't finished age-verification or tribe pick can still see the
+  // peek (same posture as pre-migration).
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (!user) redirect('/login');
-
-  // Re-use the same self-only profile RPC the (app) shell uses so the
-  // age-gate ordering stays consistent. One retry on transient RPC
-  // error; a null profile short-circuits to the same inline error
-  // affordance the shell renders.
-  let profileResult = await supabase.rpc('get_user_self');
-  if (profileResult.error) {
-    profileResult = await supabase.rpc('get_user_self');
+  if (user) {
+    const { data, error } = await supabase.rpc('get_user_self');
+    if (!error) {
+      const profile = (data?.[0] ?? null) as { onboarded_at: string | null } | null;
+      if (profile?.onboarded_at) redirect('/');
+    }
+    // A failed get_user_self for a signed-in user is recoverable — we
+    // fall through to the public render. Nothing on this page needs
+    // user state.
   }
-  const profile = profileResult.error
-    ? null
-    : ((profileResult.data?.[0] ?? null) as {
-        onboarded_at: string | null;
-        age_verified_at: string | null;
-        age_blocked_at: string | null;
-      } | null);
-  if (!profile) {
-    return (
-      <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center px-6">
-        <h1 className="font-display text-2xl font-bold text-text-primary">
-          Couldn&rsquo;t load your profile.
-        </h1>
-        <p className="mt-3 text-sm text-text-secondary">refresh to try again.</p>
-      </main>
-    );
+
+  // One retry on transient RPC error. An error after the retry falls
+  // through with `drop = null` and the empty-state render.
+  let result = await supabase.rpc('get_public_peek_drop');
+  if (result.error) {
+    result = await supabase.rpc('get_public_peek_drop');
   }
-  // Age gates come before onboarding by design — a blocked / unverified
-  // user cannot peek either.
-  if (profile.age_blocked_at) redirect('/not-eligible');
-  if (!profile.age_verified_at) redirect('/onboard/age');
+  const drop = result.error ? null : ((result.data?.[0] ?? null) as PublicPeekDrop | null);
 
-  // If the user IS already onboarded, there's nothing to peek — send
-  // them home. Keeps /peek as a strictly pre-onboarding surface.
-  if (profile.onboarded_at) redirect('/');
-
-  return <PeekClient />;
+  return <PeekClient drop={drop} isSignedIn={Boolean(user)} />;
 }

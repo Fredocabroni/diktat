@@ -1,8 +1,15 @@
-// Source-level pins for the onboarding "look around first" off-ramp.
+// Source-level pins for the public /peek off-ramp.
 // vitest-node; no React rendering. The invariants this test keeps
-// green are: un-onboarded user can reach /peek, /peek renders the
-// DropCard in read-only mode, the welcome page offers a Look around
-// first link to /peek, and the age / sign-in gates still apply.
+// green (updated for migration 20261212000000):
+//   - /peek never redirects an unauth'd visitor to /login.
+//   - /peek still redirects an already-onboarded user to Home so it
+//     stays strictly a pre-onboarding (or logged-out) surface.
+//   - the page fetches today's Drop via the anon-callable
+//     `get_public_peek_drop` RPC — not trpc.feed.list, not any
+//     authed path.
+//   - the client renders the question-first content directly (no
+//     DropCard, no CommentsPanel, no AP surface).
+//   - the welcome page still links to /peek.
 
 import { readFileSync } from 'node:fs';
 
@@ -12,45 +19,56 @@ const PAGE = readFileSync(new URL('../peek/page.tsx', import.meta.url), 'utf8');
 const CLIENT = readFileSync(new URL('../peek/PeekClient.tsx', import.meta.url), 'utf8');
 const WELCOME = readFileSync(new URL('../onboard/welcome/page.tsx', import.meta.url), 'utf8');
 
-describe('/peek — auth and age gates, no onboarding gate', () => {
-  it('redirects to /login when there is no signed-in user', () => {
-    expect(PAGE).toMatch(/if \(!user\) redirect\('\/login'\)/);
+describe('/peek server — public reach, onboarded-user bounce', () => {
+  it("does NOT redirect unauth'd visitors to /login", () => {
+    // The whole point of this PR: /peek is truly public. If the page
+    // ever re-adds this redirect, the smoke-peek spec will fail too,
+    // but a source-level pin catches it at unit-test speed.
+    expect(PAGE).not.toMatch(/if \(!user\) redirect\('\/login'\)/);
   });
-  it('age gates still apply: blocked → /not-eligible, unverified → /onboard/age', () => {
-    expect(PAGE).toMatch(/if \(profile\.age_blocked_at\) redirect\('\/not-eligible'\)/);
-    expect(PAGE).toMatch(/if \(!profile\.age_verified_at\) redirect\('\/onboard\/age'\)/);
+
+  it('bounces an already-onboarded signed-in user to Home', () => {
+    expect(PAGE).toMatch(/profile\?\.onboarded_at\)[\s\S]*?redirect\('\/'\)/);
   });
-  it('does NOT redirect un-onboarded users to /onboard/welcome', () => {
-    // Positive: the page is the pre-onboarding preview, it must not
-    // bounce on onboarded_at === null.
-    expect(PAGE).not.toMatch(/if \(!profile\.onboarded_at\) redirect\('\/onboard\/welcome'\)/);
-    // It does send an already-onboarded user to Home so /peek stays
-    // strictly pre-onboarding.
-    expect(PAGE).toMatch(/if \(profile\.onboarded_at\) redirect\('\/'\)/);
+
+  it("fetches today's Drop via the anon RPC, not trpc.feed.list", () => {
+    expect(PAGE).toMatch(/supabase\.rpc\('get_public_peek_drop'\)/);
+    expect(PAGE).not.toMatch(/trpc\.feed\.list/);
   });
 });
 
-describe('/peek client — read-only Drop + tribe CTA', () => {
-  it('renders DropCard with readOnly and no vote callback behaviour', () => {
-    expect(CLIENT).toMatch(/<DropCard[\s\S]*?readOnly/);
-    // onStance is still required by the DropCard contract but is a no-op.
-    expect(CLIENT).toMatch(/onStance=\{\(\) => \{[\s\S]*?\/\* read-only \*\//);
+describe('/peek client — read-only question-first render', () => {
+  it('receives the RPC payload as a prop — no trpc in the client', () => {
+    expect(CLIENT).not.toMatch(/trpc\./);
+    expect(CLIENT).toMatch(/PublicPeekDrop/);
   });
-  it('exposes a tribe CTA pointing at /onboard/tribe', () => {
-    expect(CLIENT).toMatch(/data-component="PeekClient\.TribeCta"/);
-    expect(CLIENT).toMatch(/href="\/onboard\/tribe"/);
-    expect(CLIENT).toContain('pick a tribe to join in');
+
+  it('renders the question-first columns directly — no DropCard', () => {
+    expect(CLIENT).not.toMatch(/<DropCard/);
+    expect(CLIENT).toMatch(/debate_question/);
+    expect(CLIENT).toMatch(/debate_for_short/);
+    expect(CLIENT).toMatch(/debate_against_short/);
   });
-  it('fetches feed.list via tRPC (no custom endpoint needed)', () => {
-    expect(CLIENT).toMatch(/trpc\.feed\.list\.useQuery\(\)/);
+
+  it('exposes a vote CTA — unauth path goes to /login, authed to /', () => {
+    expect(CLIENT).toMatch(/data-component="PeekClient\.VoteCta"/);
+    expect(CLIENT).toContain("'/login'");
+    expect(CLIENT).toContain('sign in to vote');
   });
-  it('does NOT mount the CommentsPanel on peek (no commenting pre-tribe)', () => {
+
+  it('does NOT mount CommentsPanel or any AP / tier surface', () => {
     expect(CLIENT).not.toMatch(/CommentsPanel/);
+    expect(CLIENT).not.toMatch(/\bcurrent_ap\b/);
+    expect(CLIENT).not.toMatch(/tier_id/);
   });
+
+  it('source-url helper requires https:// — refuses javascript: / data: / http:', () => {
+    // A direct DB insert of a non-https source URL must NOT reach an
+    // anchor href. The helper's single-gate shape is the invariant.
+    expect(CLIENT).toMatch(/startsWith\('https:\/\/'\)/);
+  });
+
   it('refuses engagement anti-patterns on the peek surface', () => {
-    // Scope to the JSX return bodies — the file legitimately uses
-    // `readOnly` as a prop name, so "Only" cannot be a free-text
-    // forbidden token.
     const bodyStart = CLIENT.indexOf("'use client'");
     expect(bodyStart).toBeGreaterThan(-1);
     const body = CLIENT.slice(bodyStart);
@@ -61,7 +79,7 @@ describe('/peek client — read-only Drop + tribe CTA', () => {
 });
 
 describe('/onboard/welcome — "look around first" link', () => {
-  it('surfaces a link to /peek on the welcome screen', () => {
+  it('still links to /peek from the welcome screen', () => {
     expect(WELCOME).toMatch(/data-component="OnboardWelcome\.PeekLink"/);
     expect(WELCOME).toMatch(/href="\/peek"/);
     expect(WELCOME).toContain('look around first');
