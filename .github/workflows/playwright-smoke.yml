@@ -50,6 +50,22 @@ jobs:
           NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
           NEXT_PUBLIC_SUPABASE_ANON_KEY: dummy
 
+      # Guard against Serwist silently failing to emit the service
+      # worker — the mode that caused the 2026-12-01 prod `/sw.js` 404
+      # (edge cached a 404 from an earlier deploy; web-push + offline
+      # cache broken until a cache-buster request forced revalidation).
+      # Build is authoritative; if these files are missing after
+      # `next build`, the deploy is broken regardless of what the edge
+      # ends up serving.
+      - name: Assert service worker build output
+        run: |
+          test -f apps/web/public/sw.js \
+            || { echo "::error::Serwist did not emit apps/web/public/sw.js"; exit 1; }
+          swe=$(ls apps/web/public/swe-worker-*.js 2>/dev/null | head -1)
+          test -n "$swe" \
+            || { echo "::error::Serwist did not emit apps/web/public/swe-worker-*.js"; exit 1; }
+          echo "serwist: sw.js ($(wc -c < apps/web/public/sw.js) bytes), $swe"
+
       - name: Start web
         run: |
           pnpm --filter=@diktat/web start > /tmp/web.log 2>&1 &
