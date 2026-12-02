@@ -35,6 +35,13 @@ export const metadata: Metadata = {
   title: 'Diktat',
   description: 'Politics is a combat sport. We built the arena.',
   manifest: '/manifest.json',
+  // Point every browser's implicit favicon request at the existing
+  // 192px PNG. Without this the browser auto-requests /favicon.ico
+  // which 404s and lands as a Lighthouse console-error hit.
+  icons: {
+    icon: '/icons/icon-192.png',
+    apple: '/icons/icon-192.png',
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
