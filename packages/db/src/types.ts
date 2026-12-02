@@ -2107,6 +2107,19 @@ export type Database = {
         Args: { p_claim_id: string; p_sources: Json; p_verdict: Json }
         Returns: string
       }
+      get_public_peek_drop: {
+        Args: never
+        Returns: {
+          additional_sources: Json | null
+          debate_against_short: string | null
+          debate_context: string | null
+          debate_for_short: string | null
+          debate_question: string | null
+          drop_at: string | null
+          id: string
+          primary_source_url: string | null
+        }[]
+      }
       get_user_self: {
         Args: never
         Returns: {

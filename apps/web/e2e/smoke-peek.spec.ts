@@ -14,17 +14,18 @@
 import { expect, test } from '@playwright/test';
 
 test.describe('smoke: /peek — public Drop preview', () => {
-  // The peek route currently requires auth: apps/web/app/peek/page.tsx
-  // calls supabase.auth.getUser() and redirects unauth'd visitors to
-  // /login. The "peek as public off-ramp" product thread is still
-  // open (see CLAUDE.md "Onboarding 'look around first' off-ramp"); this
-  // test will re-enable once the route goes public. Skipping is cheaper
-  // than deleting the file — skipped tests still show up in the smoke
-  // report so the TODO is visible.
-  test.skip('renders without a session', async ({ page }) => {
+  // /peek went public in migration 20261212000000: an anon-callable
+  // SECURITY DEFINER RPC (`get_public_peek_drop`) powers the server
+  // render, and page.tsx no longer redirects an unauth'd visitor to
+  // /login. If a future change silently re-adds the auth gate the
+  // unauth'd URL would flip to /login and this spec would fail.
+  test('renders without a session', async ({ page }) => {
     const resp = await page.goto('/peek');
     expect(resp?.ok(), 'GET /peek should return 2xx').toBeTruthy();
     expect(page.url()).not.toContain('/login');
     await expect(page).toHaveTitle(/Diktat/i, { timeout: 10_000 });
+    // The CTA is always rendered — whether the DB has a Drop today or
+    // not — so it's the stable signal that the page has mounted.
+    await expect(page.getByTestId('peek-drop').or(page.getByText(/no Drop/i))).toBeVisible();
   });
 });
