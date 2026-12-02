@@ -26,14 +26,32 @@ pnpm --filter=@diktat/web exec playwright test
 | `smoke-skip-undo.spec.ts`      | skip + undo opinion shift                  | TODO    | yes             |
 | `smoke-delete-account.spec.ts` | `/settings` → delete flow                  | TODO    | yes             |
 
-## Authenticated specs — pre-reqs
+## Authenticated specs — auth bypass
 
-The TODO specs need a provisioned test user. Minimum:
+The TODO specs authenticate via the test-only bypass handler at `/api/test/auth-bypass`. The handler is **impossible to enable in production**: it 404s if `NODE_ENV === 'production'`, if `VERCEL_ENV` is set (any value), or if `PLAYWRIGHT_TEST_OTP_BYPASS_SECRET` is unset. A wrong secret also returns 404 (not 403) so an attacker can't distinguish "route disabled" from "secret wrong". The secret compare is constant-time.
 
-- `PLAYWRIGHT_TEST_EMAIL` — the test user's email, resolvable through Resend in CI.
-- A way to bypass the email-OTP wait. Options (to be picked when the first authenticated spec lands):
-  1. Use the dev-only magic-link helper at `/auth/dev-link?email=…` (ships only in non-prod).
-  2. Add a scoped `PLAYWRIGHT_OTP_BYPASS_SECRET` env that `Authentication → Email Templates → Magic Link` renders in a `{{ .Token }}` dev template.
+### Env
+
+- `PLAYWRIGHT_TEST_EMAIL` — the test user's email (one re-used across runs; auto-created on first use).
+- `PLAYWRIGHT_TEST_OTP_BYPASS_SECRET` — any high-entropy string (e.g. `openssl rand -hex 32`); the handler and the Playwright spec must agree on the value. NEVER set this env on Vercel or Railway.
+
+### Flow
+
+```ts
+// 1. POST to the bypass handler.
+const r = await request.post('/api/test/auth-bypass', {
+  data: {
+    email: process.env.PLAYWRIGHT_TEST_EMAIL,
+    secret: process.env.PLAYWRIGHT_TEST_OTP_BYPASS_SECRET,
+  },
+});
+const { actionLink } = await r.json();
+
+// 2. Visit the action_link URL; Supabase redirects to /auth/callback
+//    with the session cookie set.
+await page.goto(actionLink);
+await page.waitForURL(/\/(onboard|$)/);
+```
 
 ## axe a11y
 
