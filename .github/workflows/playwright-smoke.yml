@@ -64,6 +64,12 @@ jobs:
             --project=smoke-unauthenticated \
             --reporter=github
 
+      - name: Run a11y-public axe scan
+        run: |
+          pnpm --filter=@diktat/web exec playwright test \
+            --project=a11y-public \
+            --reporter=github
+
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4

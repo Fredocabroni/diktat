@@ -43,6 +43,10 @@ pnpm-debug.log*
 .vercel/
 .railway/
 
+# Playwright test output
+apps/web/test-results/
+apps/web/playwright-report/
+
 # Claude Code transient state
 .claude/state/
 .claude/local-overrides.json
