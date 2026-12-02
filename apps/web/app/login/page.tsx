@@ -14,7 +14,18 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { TurnstileWidget } from '../../components/TurnstileWidget';
 import { isAllowedCountry } from '../../lib/country-gate';
 import { clientEnv } from '../../lib/env';
-import { getBrowserSupabaseClient } from '../../lib/supabase/browser';
+
+// Lazy-load the browser Supabase client. Previously a static top-of-file
+// import pulled @diktat/auth + @supabase/ssr + @supabase/supabase-js into
+// the first-paint bundle for /login (190 kB First Load JS). Deferring to
+// a submit handler moves that dep graph off the critical path — the
+// client only materialises on the first "Send code" / "Sign in with X" /
+// "Verify code" tap. The module-level singleton inside browser.ts keeps
+// subsequent calls free.
+async function getSupabase() {
+  const mod = await import('../../lib/supabase/browser');
+  return mod.getBrowserSupabaseClient();
+}
 
 type Step = 'email' | 'code' | 'sent';
 
@@ -139,7 +150,7 @@ function LoginInner() {
     }
     setBusy(true);
     setError(null);
-    const supabase = getBrowserSupabaseClient();
+    const supabase = await getSupabase();
     const { error } = await supabase.auth.signInWithOtp({
       email,
       options: {
@@ -171,7 +182,7 @@ function LoginInner() {
     }
     setBusy(true);
     setError(null);
-    const supabase = getBrowserSupabaseClient();
+    const supabase = await getSupabase();
     // The hosted Supabase project has the OAuth 2.0 "X / Twitter"
     // provider enabled, which is the `'x'` provider literal, NOT the
     // OAuth 1.0a `'twitter'` provider. supabase-js 2.103.3's `Provider`
@@ -200,7 +211,7 @@ function LoginInner() {
     e.preventDefault();
     setBusy(true);
     setError(null);
-    const supabase = getBrowserSupabaseClient();
+    const supabase = await getSupabase();
     const { error } = await supabase.auth.verifyOtp({
       email,
       token: code,
