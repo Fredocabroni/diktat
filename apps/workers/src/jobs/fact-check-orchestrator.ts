@@ -304,13 +304,21 @@ async function maybeFetchCitedSource(
   if (url === null || url.length === 0) return null;
 
   const fetched = await fetchOgText(fetchImpl, url);
+  // Grounding requires real body/description text — an og:title alone
+  // is near-useless as evidence. Fall through so retrievalMode reflects
+  // the provider path ('none' / 'perplexity') instead of stamping
+  // 'fetched' on a title-only fetch.
+  const titleOnly =
+    fetched !== null && (fetched.description === null || fetched.description.trim().length === 0);
+  const grounded = fetched !== null && !titleOnly;
   deps.logger.info({
     event: 'fact_check.fetched_source',
     claimId: claim.id,
     url,
-    grounded: fetched !== null,
+    grounded,
+    titleOnly,
   });
-  return fetched;
+  return grounded ? fetched : null;
 }
 
 function logHeadOutcome(
