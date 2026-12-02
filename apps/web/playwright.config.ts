@@ -22,6 +22,16 @@ import { defineConfig, devices } from '@playwright/test';
 
 const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? 'http://127.0.0.1:3000';
 
+// Only register globalSetup when the authenticated-spec env is present;
+// the unauth'd projects (smoke-peek, a11y-public) should still run on
+// a vanilla local checkout without Supabase service-role creds.
+const AUTH_READY =
+  !!process.env.NEXT_PUBLIC_SUPABASE_URL &&
+  !!process.env.SUPABASE_SERVICE_ROLE_KEY &&
+  !!process.env.PLAYWRIGHT_TEST_EMAIL;
+
+const STORAGE_STATE_PATH = './e2e/.auth/storageState.json';
+
 export default defineConfig({
   testDir: './e2e',
   timeout: 30_000,
@@ -31,6 +41,7 @@ export default defineConfig({
   retries: process.env.CI ? 1 : 0,
   workers: process.env.CI ? 2 : 1,
   reporter: process.env.CI ? [['github'], ['list']] : 'list',
+  globalSetup: AUTH_READY ? './e2e/global-setup.ts' : undefined,
   use: {
     baseURL: BASE_URL,
     trace: 'on-first-retry',
@@ -49,13 +60,15 @@ export default defineConfig({
       use: { ...devices['Pixel 7'] },
     },
     {
-      // Behind an env guard because the authenticated flows need a
-      // provisioned test user secret (PLAYWRIGHT_TEST_EMAIL +
-      // PLAYWRIGHT_TEST_OTP_BYPASS_SECRET). CI only runs this project
-      // when those secrets are available.
+      // Authenticated flows consume the storageState minted by
+      // global-setup.ts. That setup refuses to run unless
+      // NEXT_PUBLIC_SUPABASE_URL points at localhost / 127.0.0.1 AND
+      // SUPABASE_SERVICE_ROLE_KEY + PLAYWRIGHT_TEST_EMAIL are set.
+      // Everything is scoped to local Supabase only — the service role
+      // key never leaves this repo's dev env.
       name: 'smoke-authenticated',
       testMatch: /smoke-(login|onboarding|comments|skip-undo|delete-account)\.spec\.ts/,
-      use: { ...devices['Pixel 7'] },
+      use: { ...devices['Pixel 7'], storageState: STORAGE_STATE_PATH },
     },
   ],
 });
