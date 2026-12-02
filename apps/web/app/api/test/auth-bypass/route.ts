@@ -49,7 +49,13 @@ function parseBody(raw: unknown): Body | null {
   return { email: o.email, secret: o.secret };
 }
 
-const NOT_FOUND = new NextResponse('not found', { status: 404 });
+// Construct a fresh 404 per return site — a Response body is a
+// one-shot stream, so returning a module-level singleton would make
+// the second-and-later guard-reject response arrive with an empty
+// body in a long-lived dev process. (Security-reviewer LOW, PR 4b.)
+function notFound(): NextResponse {
+  return new NextResponse('not found', { status: 404 });
+}
 
 /** @returns the configured bypass secret, or null when any guard
  *  rejects — the caller returns 404 in that case so an outsider can't
@@ -71,7 +77,7 @@ function constantTimeEquals(a: string, b: string): boolean {
 
 export async function POST(req: Request): Promise<NextResponse> {
   const expectedSecret = readBypassSecret();
-  if (expectedSecret === null) return NOT_FOUND;
+  if (expectedSecret === null) return notFound();
 
   let body: unknown;
   try {
@@ -89,7 +95,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   // as a guard rejection) so there is no observable distinction
   // between "route disabled" and "wrong secret".
   if (!constantTimeEquals(secret, expectedSecret)) {
-    return NOT_FOUND;
+    return notFound();
   }
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
