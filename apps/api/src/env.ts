@@ -91,8 +91,45 @@ function emptyToUndefined(source: NodeJS.ProcessEnv): Record<string, string | un
   return out;
 }
 
+// Keys the repo's `.env.local` carries under `_DEV` / `_PROD` suffixes so
+// a single file can hold both environments' values. The API loader
+// expects unsuffixed names (what Railway's prod env delivers). For local
+// dev (NODE_ENV !== 'production'), fall back to `<key>_DEV` when the
+// unsuffixed value is absent. Documented in `.env.example`.
+//
+// Prod-safety: the fallback only applies when `NODE_ENV !== 'production'`.
+// A prod deploy where the operator has somehow leaked a `*_DEV` into the
+// env would NOT be able to boot off dev values — the unsuffixed name must
+// be set, same as before this change.
+const DEV_FALLBACK_KEYS = [
+  'SUPABASE_URL',
+  'SUPABASE_ANON_KEY',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'SUPABASE_JWT_SECRET',
+  'SUPABASE_JWT_ISSUER',
+  'SUPABASE_JWKS_URL',
+  'UPSTASH_REDIS_REST_URL',
+  'UPSTASH_REDIS_REST_TOKEN',
+] as const;
+
+function applyDevSuffixFallback(
+  source: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  if (source.NODE_ENV === 'production') return source;
+  const out = { ...source };
+  for (const key of DEV_FALLBACK_KEYS) {
+    if (out[key] === undefined) {
+      const devVal = out[`${key}_DEV`];
+      if (devVal !== undefined) out[key] = devVal;
+    }
+  }
+  return out;
+}
+
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
-  const parsed = envSchema.safeParse(emptyToUndefined(source));
+  const normalized = emptyToUndefined(source);
+  const withDevFallback = applyDevSuffixFallback(normalized);
+  const parsed = envSchema.safeParse(withDevFallback);
   if (!parsed.success) {
     const formatted = parsed.error.issues
       .map((i) => `  - ${i.path.join('.')}: ${i.message}`)
