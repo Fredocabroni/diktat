@@ -146,3 +146,36 @@ describe('workers loadEnv — TELEGRAM_DIGEST_ENABLED authorisation requirements
     expect(env.TELEGRAM_OPERATOR_USER_ID).toBe('');
   });
 });
+
+describe('workers loadEnv — _DEV suffix fallback for local dev', () => {
+  it('maps SUPABASE_URL_DEV / SUPABASE_SERVICE_ROLE_KEY_DEV / UPSTASH_*_DEV in dev', () => {
+    const env = loadEnv({
+      DATABASE_URL: 'postgres://u:p@h:5432/d',
+      SUPABASE_URL_DEV: 'http://127.0.0.1:54321',
+      SUPABASE_SERVICE_ROLE_KEY_DEV: 'svc',
+      UPSTASH_REDIS_REST_URL_DEV: 'https://u.upstash.io',
+      UPSTASH_REDIS_REST_TOKEN_DEV: 't',
+      NODE_ENV: 'development',
+    });
+    expect(env.SUPABASE_URL).toBe('http://127.0.0.1:54321');
+    expect(env.UPSTASH_REDIS_REST_URL).toBe('https://u.upstash.io');
+  });
+
+  it('unsuffixed name wins over _DEV when both are set', () => {
+    const env = loadEnv({ ...base, SUPABASE_URL_DEV: 'http://wrong.example' });
+    expect(env.SUPABASE_URL).toBe('https://x.supabase.co');
+  });
+
+  it('NODE_ENV=production disables the _DEV fallback', () => {
+    expect(() =>
+      loadEnv({
+        DATABASE_URL: 'postgres://u:p@h:5432/d',
+        SUPABASE_URL_DEV: 'http://127.0.0.1:54321',
+        SUPABASE_SERVICE_ROLE_KEY_DEV: 'svc',
+        UPSTASH_REDIS_REST_URL_DEV: 'https://u.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN_DEV: 't',
+        NODE_ENV: 'production',
+      }),
+    ).toThrow(/SUPABASE_URL/);
+  });
+});

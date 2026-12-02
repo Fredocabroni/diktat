@@ -196,8 +196,36 @@ function emptyToUndefined(source: NodeJS.ProcessEnv): Record<string, string | un
   return out;
 }
 
+// Dev convenience: the repo's .env.local carries Supabase / Upstash values
+// under `_DEV` / `_PROD` suffixes. For local dev (NODE_ENV !== 'production'),
+// fall back to `<key>_DEV` when the unsuffixed name isn't set. Production
+// never falls back — a prod deploy must set the unsuffixed name explicitly.
+// Documented in `.env.example`.
+const DEV_FALLBACK_KEYS = [
+  'SUPABASE_URL',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'UPSTASH_REDIS_REST_URL',
+  'UPSTASH_REDIS_REST_TOKEN',
+] as const;
+
+function applyDevSuffixFallback(
+  source: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  if (source.NODE_ENV === 'production') return source;
+  const out = { ...source };
+  for (const key of DEV_FALLBACK_KEYS) {
+    if (out[key] === undefined) {
+      const devVal = out[`${key}_DEV`];
+      if (devVal !== undefined) out[key] = devVal;
+    }
+  }
+  return out;
+}
+
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
-  const parsed = envSchema.safeParse(emptyToUndefined(source));
+  const normalized = emptyToUndefined(source);
+  const withDevFallback = applyDevSuffixFallback(normalized);
+  const parsed = envSchema.safeParse(withDevFallback);
   if (!parsed.success) {
     const formatted = parsed.error.issues
       .map((i) => `  - ${i.path.join('.')}: ${i.message}`)
