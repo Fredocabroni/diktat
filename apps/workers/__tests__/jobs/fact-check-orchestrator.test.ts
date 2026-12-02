@@ -557,4 +557,91 @@ describe('factCheckOrchestratorHandler', () => {
       }),
     ).rejects.toThrow(/fact_check_persist_verdict RPC failed.*permission denied/);
   });
+
+  // Follow-up to #353: an og:title alone is not grounding. The
+  // fetched-source path must stamp retrieval_mode='fetched' only when
+  // real body/description text landed; title-only falls through to
+  // the provider-derived mode.
+  describe('retrieval_mode fetched-vs-none (title-only guard)', () => {
+    const REF_ID = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
+    const SOURCE_URL = 'https://www.reuters.com/world/story-x';
+
+    const fetchServing = (html: string): typeof globalThis.fetch =>
+      (async (_input: unknown, _init?: unknown): Promise<Response> =>
+        ({
+          status: 200,
+          ok: true,
+          headers: { get: () => null },
+          body: null,
+          arrayBuffer: async () => new TextEncoder().encode(html).buffer,
+        }) as unknown as Response) as unknown as typeof globalThis.fetch;
+
+    function runOrchestrator(html: string) {
+      const state: FakeState = {
+        rpcCalls: [],
+        rpcResults: new Map([
+          ['fact_check_dedup_lookup', { data: { hit: false }, error: null }],
+          ['fact_check_persist_verdict', { data: 'v', error: null }],
+        ]),
+        selects: [],
+        updates: [],
+        updateError: null,
+      };
+      // Single row carries both the claim fields and news_topics.primary_source_url;
+      // buildSupabase returns the same row for both maybeSingle() calls.
+      const supabase = buildSupabase(state, {
+        id: CLAIM_ID,
+        claim_text: 'claim',
+        claim_context: '',
+        ref_type: 'news_topic',
+        ref_id: REF_ID,
+        primary_source_url: SOURCE_URL,
+      });
+      const logger = buildLogger();
+      return { state, supabase, logger } as const;
+    }
+
+    it('title-only fetch → retrieval_mode="none", log event stamps titleOnly=true', async () => {
+      const titleOnlyHtml =
+        '<html><head><meta property="og:title" content="A Breaking Story"></head><body></body></html>';
+      const { state, supabase, logger } = runOrchestrator(titleOnlyHtml);
+      await factCheckOrchestratorHandler(row(), {
+        supabase,
+        logger,
+        invoke: fakeInvoke({ verdict: 'supported', provider: 'anthropic' }) as never,
+        providerEnv: PROVIDER_ENV,
+        fetch: fetchServing(titleOnlyHtml),
+      });
+      const persistArgs = state.rpcCalls.find((c) => c.fn === 'fact_check_persist_verdict')!
+        .args as { p_verdict: { retrieval_mode: string; authoritative: boolean } };
+      expect(persistArgs.p_verdict.retrieval_mode).toBe('none');
+      const fetchedLog = logger.calls.find(
+        (c) => (c.obj as { event?: string }).event === 'fact_check.fetched_source',
+      );
+      expect(fetchedLog?.obj).toMatchObject({ grounded: false, titleOnly: true });
+    });
+
+    it('title+description fetch → retrieval_mode="fetched", log event stamps titleOnly=false', async () => {
+      const fullHtml =
+        '<html><head>' +
+        '<meta property="og:title" content="A Breaking Story">' +
+        '<meta property="og:description" content="Body paragraph with real context.">' +
+        '</head><body></body></html>';
+      const { state, supabase, logger } = runOrchestrator(fullHtml);
+      await factCheckOrchestratorHandler(row(), {
+        supabase,
+        logger,
+        invoke: fakeInvoke({ verdict: 'supported', provider: 'anthropic' }) as never,
+        providerEnv: PROVIDER_ENV,
+        fetch: fetchServing(fullHtml),
+      });
+      const persistArgs = state.rpcCalls.find((c) => c.fn === 'fact_check_persist_verdict')!
+        .args as { p_verdict: { retrieval_mode: string } };
+      expect(persistArgs.p_verdict.retrieval_mode).toBe('fetched');
+      const fetchedLog = logger.calls.find(
+        (c) => (c.obj as { event?: string }).event === 'fact_check.fetched_source',
+      );
+      expect(fetchedLog?.obj).toMatchObject({ grounded: true, titleOnly: false });
+    });
+  });
 });
