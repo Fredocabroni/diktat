@@ -19,6 +19,7 @@ A Gen Z political news + debate PWA. "TikTok meets Duolingo meets Reuters raised
 
 ## Rules for Claude
 
+- **Reuse before you build.** Before building any new feature or system, first search for existing tools, open-source projects, Claude Code skills or plugins that already do it. Report what you found and recommend using or adapting one before writing new code. Only build from scratch if nothing fits, and say why.
 - Default model: Opus 4.7 xhigh.
 - Enter plan mode for any multi-file change. Get approval before execution unless the scope is clearly a single bounded fix.
 - Use the `explore` subagent for any unknown area of the repo.
