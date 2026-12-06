@@ -5,7 +5,17 @@ import type { ScheduledJobRow } from '../../src/jobs/scheduler.js';
 import type { Logger } from '../../src/logger.js';
 import type { ServiceClient } from '../../src/supabase.js';
 
-const { selectDropFromPool, decideCurationMode, todayDropAtEt, DOMINANCE_RATIO } = __testing;
+const {
+  selectDropFromPool,
+  decideCurationMode,
+  todayDropAtEt,
+  DOMINANCE_RATIO,
+  sidesBalanced,
+  isStaleQuestion,
+  clusterOutletsSatisfyS3,
+  collectAllowlistedOutletUrls,
+  SIDE_PARITY_MIN_RATIO,
+} = __testing;
 
 // ---------------------------------------------------------------------------
 // Pure selection logic
@@ -1487,11 +1497,22 @@ function prCreputableState(opts: {
         drop_published_at: null,
       },
     ],
+    // Default cluster satisfies the S3 outlet-balance invariant: ≥2
+    // allowlisted outlets from ≥2 distinct lean-groups (AP = center,
+    // NPR = left). A single-outlet override via `opts.outlets` is now
+    // an invariant-fail path by design — see the `s3_invariant_fail`
+    // skip test below.
     outletRows: opts.outlets ?? [
       {
         global_event_id: geid,
         host: 'apnews.com',
         url: 'https://apnews.com/article/fetched',
+        outlet_type: 'news',
+      },
+      {
+        global_event_id: geid,
+        host: 'npr.org',
+        url: 'https://npr.org/article/fetched',
         outlet_type: 'news',
       },
     ],
@@ -1653,11 +1674,19 @@ describe('dropPublishHandler — PR C: S3 enforcement + reputable text wiring', 
           drop_published_at: null,
         },
       ],
+      // Two-outlet cluster so the S3 invariant passes at publish time —
+      // the fetch failure is the gate under test, not the S3 gate.
       outletRows: [
         {
           global_event_id: 'cluster-fail',
           host: 'apnews.com',
           url: 'https://apnews.com/article/dead',
+          outlet_type: 'news',
+        },
+        {
+          global_event_id: 'cluster-fail',
+          host: 'npr.org',
+          url: 'https://npr.org/article/dead',
           outlet_type: 'news',
         },
       ],
@@ -2446,9 +2475,16 @@ describe('dropPublishHandler — §12-§15 debate gate: walker fall-through', ()
     };
     const supabase = buildSupabase(state);
     const logger = buildLogger();
+    // Both sides over the 20-word cap AND length-balanced within 30%
+    // so the §14 parity check passes and the truncation gate is what
+    // trims the output. A single over-length side opposite a short
+    // one now skips as `imbalanced_sides` — that path is covered by
+    // its own test below.
     const stillOver = makeDebateRewrite({
       debate_for_short:
         'Senate Democrats and Sen. Schumer argue this historic bill delivers overdue federal investment in roads bridges transit housing water and broadband nationwide.',
+      debate_against_short:
+        'Senate Republicans and Sen. McConnell argue this unfunded federal spending expands overreach into state transportation policy without any credible offset or budget discipline.',
     });
     const invoke = perTitleInvoke({ 'EPA finalizes clean air rule': stillOver });
     await dropPublishHandler(row(), { supabase, logger, invoke });
@@ -2560,5 +2596,160 @@ describe('dropPublishHandler — §12-§15 debate gate: walker fall-through', ()
     expect(insert.debate_for_short).toBe(VALID_DEBATE_FIELDS.debate_for_short);
     expect(insert.debate_against_short).toBe(VALID_DEBATE_FIELDS.debate_against_short);
     expect(state.pickSourceCalls).toEqual([{ p_drop_date: todayISO, p_pick_source: 'operator' }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Drop-quality fixture — today's Netanyahu /peek Drop (2026-12-05).
+//
+// Three defects observed on that Drop and the gates added to catch each:
+//   (1) Only one source rendered (npr.org). `clusterOutletsSatisfyS3`
+//       + `collectAllowlistedOutletUrls` enforce the S3 outlet-balance
+//       invariant at Drop-publish time and collect the other allowlisted
+//       outlets for `news_topics.additional_sources`.
+//   (2) The FOR side read like a real reason; the AGAINST side was a
+//       one-line stub. `sidesBalanced` rejects a pair whose shorter side
+//       is under `SIDE_PARITY_MIN_RATIO` (70%) of the longer.
+//   (3) The question re-litigated an event already decided ("should the
+//       Knesset hold the vote?" when context says the vote already
+//       happened). `isStaleQuestion` rejects when the context carries a
+//       settled-outcome marker and the question lacks a forward reference.
+//
+// The fixture is representative of the shape, not a copy of the exact
+// Drop — the real NPR article text isn't in-tree.
+// ---------------------------------------------------------------------------
+
+const NETANYAHU_FIXTURE = {
+  outlets_single_npr: [
+    { host: 'npr.org', url: 'https://npr.org/article/knesset-vote', outlet_type: 'news' as const },
+  ],
+  outlets_two_group: [
+    { host: 'npr.org', url: 'https://npr.org/article/knesset-vote', outlet_type: 'news' as const },
+    {
+      host: 'apnews.com',
+      url: 'https://apnews.com/article/knesset-vote',
+      outlet_type: 'news' as const,
+    },
+  ],
+  outlets_two_outlets_same_group: [
+    // Both NPR (left) and NYT (left) — two outlets, one group. S3 fail.
+    { host: 'npr.org', url: 'https://npr.org/article/knesset-vote', outlet_type: 'news' as const },
+    {
+      host: 'nytimes.com',
+      url: 'https://nytimes.com/article/knesset-vote',
+      outlet_type: 'news' as const,
+    },
+  ],
+  for_concrete:
+    'Likud and PM Netanyahu argue the coalition is needed to finish security operations in Gaza.',
+  against_stub: 'Opposition parties disagree.',
+  against_balanced:
+    'Yesh Atid and MK Lapid argue the coalition has lost its mandate and must call new elections.',
+  context_settled:
+    'The Knesset held a confidence vote Thursday. PM Netanyahu was confirmed by a 61-59 margin.',
+  question_stale: 'Should the Knesset confirm PM Netanyahu in the confidence vote?',
+  question_forward: 'Should the Knesset now move to pass the 2027 budget the coalition promised?',
+};
+
+function makeNetanyahuRewrite(overrides: Partial<DebateFields>) {
+  return {
+    headline: '',
+    summary: '',
+    claim: '',
+    debate_question: NETANYAHU_FIXTURE.question_forward,
+    debate_context: NETANYAHU_FIXTURE.context_settled,
+    debate_for_short: NETANYAHU_FIXTURE.for_concrete,
+    debate_against_short: NETANYAHU_FIXTURE.against_balanced,
+    ...overrides,
+  };
+}
+
+describe('Netanyahu Drop fixture — three drop-quality gates', () => {
+  describe('(1) S3 outlet-balance invariant at Drop-publish time', () => {
+    it("single-outlet cluster (only NPR, matching today's /peek Drop): invariant fails", () => {
+      expect(clusterOutletsSatisfyS3(NETANYAHU_FIXTURE.outlets_single_npr)).toBe(false);
+    });
+
+    it('two outlets from one lean-group (NPR + NYT, both left): invariant fails', () => {
+      expect(clusterOutletsSatisfyS3(NETANYAHU_FIXTURE.outlets_two_outlets_same_group)).toBe(false);
+    });
+
+    it('two outlets from two lean-groups (NPR left + AP center): invariant passes', () => {
+      expect(clusterOutletsSatisfyS3(NETANYAHU_FIXTURE.outlets_two_group)).toBe(true);
+    });
+
+    it('collectAllowlistedOutletUrls excludes the primary and keeps the rest', () => {
+      const primary = 'https://npr.org/article/knesset-vote';
+      const extras = collectAllowlistedOutletUrls(NETANYAHU_FIXTURE.outlets_two_group, primary);
+      expect(extras).toEqual(['https://apnews.com/article/knesset-vote']);
+    });
+
+    it('collectAllowlistedOutletUrls skips non-allowlisted outlets even when they appear in the cluster', () => {
+      const primary = 'https://apnews.com/article/knesset-vote';
+      const extras = collectAllowlistedOutletUrls(
+        [
+          ...NETANYAHU_FIXTURE.outlets_two_group,
+          {
+            host: 'random-blog.example',
+            url: 'https://random-blog.example/x',
+            outlet_type: 'news' as const,
+          },
+        ],
+        primary,
+      );
+      expect(extras).toEqual(['https://npr.org/article/knesset-vote']);
+    });
+  });
+
+  describe('(2) Side-parity gate', () => {
+    it("concrete FOR vs. one-line AGAINST stub (today's Drop shape): parity fails", () => {
+      expect(
+        sidesBalanced(
+          makeNetanyahuRewrite({ debate_against_short: NETANYAHU_FIXTURE.against_stub }),
+        ),
+      ).toBe(false);
+    });
+
+    it('concrete FOR vs. concrete AGAINST within ~30% length: parity passes', () => {
+      expect(sidesBalanced(makeNetanyahuRewrite({}))).toBe(true);
+    });
+
+    it('parity threshold is 70% (the ~30% spec)', () => {
+      expect(SIDE_PARITY_MIN_RATIO).toBe(0.7);
+    });
+
+    it('empty AGAINST side fails parity even when FOR is concrete', () => {
+      expect(sidesBalanced(makeNetanyahuRewrite({ debate_against_short: '' }))).toBe(false);
+    });
+  });
+
+  describe('(3) Staleness gate', () => {
+    it('context describes a settled outcome AND question re-asks it: stale', () => {
+      expect(
+        isStaleQuestion(
+          makeNetanyahuRewrite({ debate_question: NETANYAHU_FIXTURE.question_stale }),
+        ),
+      ).toBe(true);
+    });
+
+    it('context describes a settled outcome BUT question asks about what comes next: fresh', () => {
+      expect(isStaleQuestion(makeNetanyahuRewrite({}))).toBe(false);
+    });
+
+    it('context does NOT describe a settled outcome: question is fresh regardless of wording', () => {
+      expect(
+        isStaleQuestion(
+          makeNetanyahuRewrite({
+            debate_question: 'Should the Knesset pass the budget?',
+            debate_context:
+              'The Knesset is scheduled to vote on the 2027 budget next week; the coalition holds 61 of 120 seats.',
+          }),
+        ),
+      ).toBe(false);
+    });
+
+    it('empty question: never stale (nothing to check against)', () => {
+      expect(isStaleQuestion(makeNetanyahuRewrite({ debate_question: '' }))).toBe(false);
+    });
   });
 });

@@ -68,6 +68,7 @@
 import { createHash } from 'crypto';
 
 import { escapeHtml, scrubMessage } from '@diktat/shared/alerts';
+import { leanToGroup, lookupOutlet, type OutletGroup } from '@diktat/shared/news-outlets';
 
 import {
   DROP_HEADLINE_REWRITE_SYSTEM_PROMPT,
@@ -229,6 +230,40 @@ function isDebatePayloadPartial(r: DropHeadlineRewriteOutput): boolean {
     r.debate_for_short.length === 0 ||
     r.debate_against_short.length === 0
   );
+}
+
+/** §14 PARITY — each side must state a concrete reason, with the shorter
+ *  side's character length at least `SIDE_PARITY_MIN_RATIO` of the longer.
+ *  Catches "Likud argues …" (18 words) opposite "supporters disagree" (2
+ *  words) — a one-sided debate dressed up as two. Trim first so trailing
+ *  whitespace doesn't inflate a stub. Empty strings are caught upstream by
+ *  `isDebatePayloadPartial`; this check only runs when both are non-empty. */
+const SIDE_PARITY_MIN_RATIO = 0.7;
+function sidesBalanced(r: DropHeadlineRewriteOutput): boolean {
+  const forLen = r.debate_for_short.trim().length;
+  const againstLen = r.debate_against_short.trim().length;
+  if (forLen === 0 || againstLen === 0) return false;
+  const min = Math.min(forLen, againstLen);
+  const max = Math.max(forLen, againstLen);
+  return min / max >= SIDE_PARITY_MIN_RATIO;
+}
+
+/** §16 STALENESS — the context describes an event already decided AND the
+ *  question lacks a forward reference. Two narrow regexes, both tuned to
+ *  err toward false negatives (don't over-reject): the SETTLED pattern
+ *  requires an explicit past-tense outcome verb or an "already" marker;
+ *  the FORWARD pattern accepts any next-step marker in the question. A
+ *  question about what comes next after a decided event is fresh; a
+ *  question re-litigating the decided thing is stale. */
+const SETTLED_CONTEXT_RE =
+  /\b(?:was|were|has been|have been|had been)\s+(?:held|voted|passed|approved|confirmed|rejected|defeated|enacted|signed|certified|elected|convicted|acquitted|sentenced|ruled|decided|survived)\b|\balready\b|\byesterday\b|\b(?:survived|conceded)\s+(?:the|a|its|his|her|their)\b|\b(?:passed|confirmed|rejected|certified|approved|defeated|ruled)\s+\d/i;
+const FORWARD_QUESTION_RE =
+  /\b(?:now|next|future|after|going\s+forward|then|continue|soon|following|subsequently|further|step)\b/i;
+function isStaleQuestion(r: DropHeadlineRewriteOutput): boolean {
+  if (r.debate_question === '' || r.debate_context === '') return false;
+  if (!SETTLED_CONTEXT_RE.test(r.debate_context)) return false;
+  if (FORWARD_QUESTION_RE.test(r.debate_question)) return false;
+  return true;
 }
 
 /** Structured-output contract for the topic_fact_explainer task (A4).
@@ -426,6 +461,12 @@ interface PickedSource {
    *  (reputable path), false if it's the candidate's own source_url
    *  (primary/direct path). */
   readonly fromClusterOutletFetch: boolean;
+  /** Other allowlisted news-type outlet URLs from the same cluster
+   *  (reputable path only; primary/direct returns []). Stamped into
+   *  `news_topics.additional_sources` and rendered by /peek + the Drop
+   *  card so one Drop can show every outlet that satisfied the S3
+   *  invariant — not just NPR. */
+  readonly additionalSources: readonly string[];
 }
 
 function pickedFromCandidate(c: ActiveCandidate): PickedSource {
@@ -435,16 +476,18 @@ function pickedFromCandidate(c: ActiveCandidate): PickedSource {
     title: c.source_title,
     summary: c.summary,
     fromClusterOutletFetch: false,
+    additionalSources: [],
   };
 }
 
-function pickedFromText(text: DropTextSource): PickedSource {
+function pickedFromText(text: DropTextSource, additionalSources: readonly string[]): PickedSource {
   return {
     url: text.url,
     host: text.host,
     title: text.title,
     summary: text.description,
     fromClusterOutletFetch: true,
+    additionalSources,
   };
 }
 
@@ -670,7 +713,7 @@ export const dropPublishHandler: JobHandler = async (row, deps) => {
       is_block_exhausted: blockExhausted,
       dedup_cluster_id: chosen.dedup_cluster_id,
       curation_mode: curationMode,
-      additional_sources: [],
+      additional_sources: source.additionalSources,
       fact_explainer: factExplainer,
       fact_explainer_generated_at: factExplainer === null ? null : now.toISOString(),
       debate_question: rewrite.debate_question.length > 0 ? rewrite.debate_question : null,
@@ -900,7 +943,10 @@ type CandidateSkipReason =
   | 'rewrite_failed'
   | 'no_fair_question'
   | 'partial_debate_payload'
-  | 'fabricated_quotes';
+  | 'fabricated_quotes'
+  | 'imbalanced_sides'
+  | 'stale_question'
+  | 's3_invariant_fail';
 
 interface CandidateAttempt {
   readonly kind: 'ok' | 'skip';
@@ -978,11 +1024,14 @@ async function tryPublishCandidate(
     if (!candidate.global_event_id) {
       return { kind: 'skip', reason: 'no_global_event_id' };
     }
-    const text = await tryFetchReputableText(deps, candidate);
-    if (text === null) {
+    const fetched = await tryFetchReputableText(deps, candidate);
+    if (fetched.kind === 's3_invariant_fail') {
+      return { kind: 'skip', reason: 's3_invariant_fail' };
+    }
+    if (fetched.kind === 'fetch_failed') {
       return { kind: 'skip', reason: 'text_fetch_failed' };
     }
-    source = pickedFromText(text);
+    source = pickedFromText(fetched.text, fetched.additionalSources);
   }
   const rewriteOutcome = await runRewriteWithRetries(deps, candidate, source);
   if (rewriteOutcome.kind === 'ok') {
@@ -1023,6 +1072,7 @@ async function runRewriteWithRetries(
   if (first === 'failed') return { kind: 'skip', reason: 'rewrite_failed' };
   if (first.debate_question === '') return { kind: 'skip', reason: 'no_fair_question' };
   if (isDebatePayloadPartial(first)) return { kind: 'skip', reason: 'partial_debate_payload' };
+  if (isStaleQuestion(first)) return { kind: 'skip', reason: 'stale_question' };
 
   const firstQuotesOk =
     allQuotesVerbatim(first.debate_for_short, sourceText) &&
@@ -1030,17 +1080,20 @@ async function runRewriteWithRetries(
   const firstWordsOk =
     countWords(first.debate_for_short) <= MAX_SHORT_WORDS &&
     countWords(first.debate_against_short) <= MAX_SHORT_WORDS;
-  if (firstQuotesOk && firstWordsOk) return { kind: 'ok', rewrite: first };
+  const firstSidesOk = sidesBalanced(first);
+  if (firstQuotesOk && firstWordsOk && firstSidesOk) return { kind: 'ok', rewrite: first };
 
   const retry = await rewriteOnce(deps, candidate, source);
   if (retry === 'failed') return { kind: 'skip', reason: 'rewrite_failed' };
   if (retry.debate_question === '') return { kind: 'skip', reason: 'no_fair_question' };
   if (isDebatePayloadPartial(retry)) return { kind: 'skip', reason: 'partial_debate_payload' };
+  if (isStaleQuestion(retry)) return { kind: 'skip', reason: 'stale_question' };
 
   const retryQuotesOk =
     allQuotesVerbatim(retry.debate_for_short, sourceText) &&
     allQuotesVerbatim(retry.debate_against_short, sourceText);
   if (!retryQuotesOk) return { kind: 'skip', reason: 'fabricated_quotes' };
+  if (!sidesBalanced(retry)) return { kind: 'skip', reason: 'imbalanced_sides' };
 
   const needsTruncate =
     countWords(retry.debate_for_short) > MAX_SHORT_WORDS ||
@@ -1092,23 +1145,47 @@ function humanCandidateSkipReason(reason: CandidateSkipReason): string {
       return 'the rewrite returned a half-filled debate payload';
     case 'fabricated_quotes':
       return 'the rewrite produced quotation marks not found verbatim in the source';
+    case 'imbalanced_sides':
+      return 'the two debate sides are not comparable in substance (parity check failed)';
+    case 'stale_question':
+      return 'the question re-litigates an event whose outcome is already decided';
+    case 's3_invariant_fail':
+      return 'the cluster lacks ≥2 allowlisted outlets from ≥2 lean-groups';
   }
 }
 
+/** Result of a reputable text-fetch attempt.
+ *    - 'ok'                 → text fetched AND S3 outlet-balance invariant
+ *                             holds; additionalSources carries the other
+ *                             allowlisted news-type URLs for the row.
+ *    - 's3_invariant_fail'  → cluster lacks ≥2 allowlisted outlets from
+ *                             ≥2 lean-groups at publish time (defense in
+ *                             depth against the SQL RPC — the cluster can
+ *                             drift between candidate pick and publish).
+ *    - 'fetch_failed'       → no outlet yielded readable text / the DB
+ *                             reads failed / there was no fetch impl. */
+type ReputableFetchResult =
+  | { kind: 'ok'; text: DropTextSource; additionalSources: readonly string[] }
+  | { kind: 's3_invariant_fail' }
+  | { kind: 'fetch_failed' };
+
 /** Load a reputable candidate's GDELT cluster outlets + best_news_url,
- *  rank them via pickTextSources, and fetch the first readable one. */
+ *  enforce the S3 outlet-balance invariant at publish time (≥2 allowlisted
+ *  news-type outlets from ≥2 distinct lean-groups), and fetch the first
+ *  readable one. On invariant pass, collects the other allowlisted news-
+ *  type URLs for `news_topics.additional_sources`. */
 async function tryFetchReputableText(
   deps: Parameters<JobHandler>[1],
   candidate: ActiveCandidate,
-): Promise<DropTextSource | null> {
-  if (!candidate.global_event_id) return null;
+): Promise<ReputableFetchResult> {
+  if (!candidate.global_event_id) return { kind: 'fetch_failed' };
   const fetchImpl = deps.fetch ?? globalThis.fetch;
   if (!fetchImpl) {
     deps.logger.warn({
       event: 'drop_publish.no_fetch_impl',
       candidateId: candidate.id,
     });
-    return null;
+    return { kind: 'fetch_failed' };
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { data: clusterData, error: clusterErr } = (await (deps.supabase as any)
@@ -1125,7 +1202,7 @@ async function tryFetchReputableText(
       candidateId: candidate.id,
       message: scrubMessage(clusterErr.message),
     });
-    return null;
+    return { kind: 'fetch_failed' };
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { data: outletData, error: outletErr } = (await (deps.supabase as any)
@@ -1141,16 +1218,76 @@ async function tryFetchReputableText(
       candidateId: candidate.id,
       message: scrubMessage(outletErr.message),
     });
-    return null;
+    return { kind: 'fetch_failed' };
   }
   const outlets = outletData ?? [];
+  if (!clusterOutletsSatisfyS3(outlets)) {
+    deps.logger.info({
+      event: 'drop_publish.s3_invariant_fail',
+      candidateId: candidate.id,
+      globalEventId: candidate.global_event_id,
+    });
+    return { kind: 's3_invariant_fail' };
+  }
   const sources = pickTextSources(
     outlets,
     clusterData?.best_news_url ?? null,
     clusterData?.best_news_host ?? null,
   );
-  if (sources.length === 0) return null;
-  return fetchFirstReadable(fetchImpl, sources, PER_CANDIDATE_TEXT_FETCH_ATTEMPTS);
+  if (sources.length === 0) return { kind: 'fetch_failed' };
+  const text = await fetchFirstReadable(fetchImpl, sources, PER_CANDIDATE_TEXT_FETCH_ATTEMPTS);
+  if (text === null) return { kind: 'fetch_failed' };
+  const additionalSources = collectAllowlistedOutletUrls(outlets, text.url);
+  return { kind: 'ok', text, additionalSources };
+}
+
+/** S3 outlet-balance invariant: the cluster must carry ≥2 distinct
+ *  allowlisted news-type outlets from ≥2 distinct lean-groups. The SQL
+ *  RPC `pick_drop_eligible_candidates` enforces this at candidate-pool
+ *  time, but a stale outlet row or a race between pool-pick and publish
+ *  could leave a cluster that no longer qualifies. Enforce here too so
+ *  the news_topics row can never be written with a single-outlet, single-
+ *  group cluster behind it — which is exactly the "only NPR" Netanyahu
+ *  Drop we saw. */
+function clusterOutletsSatisfyS3(outlets: ReadonlyArray<GdeltClusterOutletRow>): boolean {
+  const hosts = new Set<string>();
+  const groups = new Set<OutletGroup>();
+  for (const o of outlets) {
+    if (o.outlet_type !== 'news') continue;
+    const outlet = lookupOutlet(o.host);
+    if (outlet === null) continue;
+    if (outlet.type !== 'news') continue;
+    hosts.add(outlet.domain);
+    groups.add(leanToGroup(outlet.lean));
+    if (hosts.size >= 2 && groups.size >= 2) return true;
+  }
+  return false;
+}
+
+/** Collect the other allowlisted news-type outlet URLs from the cluster,
+ *  excluding the primary (already stamped as primary_source_url). HTTPS-
+ *  only and deduped by apex domain so a cluster with two CNN mentions
+ *  does not render two CNN pills. Order is the DB's row order (trending-
+ *  signal insert order from news-ingest), which is already roughly
+ *  outlet-recency. */
+function collectAllowlistedOutletUrls(
+  outlets: ReadonlyArray<GdeltClusterOutletRow>,
+  primaryUrl: string,
+): readonly string[] {
+  const seenDomains = new Set<string>();
+  const out: string[] = [];
+  for (const o of outlets) {
+    if (o.outlet_type !== 'news') continue;
+    if (o.url === primaryUrl) continue;
+    if (!o.url.startsWith('https://')) continue;
+    const outlet = lookupOutlet(o.host);
+    if (outlet === null) continue;
+    if (outlet.type !== 'news') continue;
+    if (seenDomains.has(outlet.domain)) continue;
+    seenDomains.add(outlet.domain);
+    out.push(o.url);
+  }
+  return out;
 }
 
 /** Generate a slug from the source title + ET date. Citext-unique on
@@ -1408,4 +1545,9 @@ export const __testing = {
   isDebatePayloadPartial,
   normalizeQuoteChars,
   humanCandidateSkipReason,
+  sidesBalanced,
+  isStaleQuestion,
+  clusterOutletsSatisfyS3,
+  collectAllowlistedOutletUrls,
+  SIDE_PARITY_MIN_RATIO,
 };
