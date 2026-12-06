@@ -57,8 +57,11 @@ test('authenticated core loop: vote → split → reply → steelman → skip', 
     'agree',
     { timeout: 10_000 },
   );
+  // SplitBar renders after trpc.feed.getSplit resolves, which only
+  // fires post-lock. Cold-start wall-clock can exceed 10 s on CI;
+  // 30 s gives the roundtrip room before flaking.
   await expect(dropCard.locator('[data-component="SplitBar"]').first()).toBeVisible({
-    timeout: 10_000,
+    timeout: 30_000,
   });
 
   // Step 4: open the comments panel.

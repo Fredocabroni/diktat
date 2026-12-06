@@ -72,9 +72,13 @@ export async function seedCoreLoop(): Promise<SeededCoreLoop> {
   const admin = makeAdmin();
 
   // 0. Stamp user A (PLAYWRIGHT_TEST_EMAIL — the Playwright-authed
-  //    session) as onboarded so the (app) layout stops redirecting to
-  //    /onboard/welcome. email lives on auth.users, not public.users,
-  //    so resolve the id first then stamp public.users by id.
+  //    session) past both the age-attest + onboarding gates so the
+  //    (app) layout stops redirecting. The layout's gate order is
+  //    age_blocked_at → age_verified_at → onboarded_at; a human
+  //    signup normally walks /onboard/age before /onboard/welcome,
+  //    and global-setup skips both flows, so we stamp both here.
+  //    email lives on auth.users, not public.users, so resolve the id
+  //    first then stamp public.users by id.
   const testEmail = process.env.PLAYWRIGHT_TEST_EMAIL;
   if (!testEmail) {
     throw new Error('seed-core-loop: PLAYWRIGHT_TEST_EMAIL is required');
@@ -85,15 +89,15 @@ export async function seedCoreLoop(): Promise<SeededCoreLoop> {
       `seed-core-loop: user A auth row missing for ${testEmail} — global-setup must run first`,
     );
   }
+  const nowIso = new Date().toISOString();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const onboardStamp = await (admin as any)
     .from('users')
-    .update({ onboarded_at: new Date().toISOString() })
-    .eq('id', userAId)
-    .is('onboarded_at', null);
+    .update({ onboarded_at: nowIso, age_verified_at: nowIso })
+    .eq('id', userAId);
   if (onboardStamp.error) {
     throw new Error(
-      `seed-core-loop: stamp onboarded_at on user A failed: ${onboardStamp.error.message}`,
+      `seed-core-loop: stamp onboarded_at + age_verified_at on user A failed: ${onboardStamp.error.message}`,
     );
   }
 
