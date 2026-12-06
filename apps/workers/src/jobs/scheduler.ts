@@ -40,6 +40,8 @@ import { localBoundarySweepHandler } from './local-boundary-sweep.js';
 import { newsDedupRankHandler } from './news-dedup-rank.js';
 import { orphanBattleReaperHandler } from './orphan-battle-reaper.js';
 import { buildNewsIngestHandler } from './news-ingest.js';
+import type { PrivyWalletProvider } from './privy-provision.js';
+import { buildPrivyProvisionHandler } from './privy-provision-handler.js';
 import { buildPushDeliverHandler, type WebPushSender } from './push-deliver.js';
 import { riskPushHandler } from './risk-push.js';
 import type { ServiceClient } from '../supabase.js';
@@ -428,14 +430,25 @@ export const defaultHandlers: Readonly<Record<string, JobHandler>> = Object.free
  *  keys must never leave the workers process. When sender is null (VAPID env
  *  not configured), the handler still claims push_deliver rows but stamps
  *  them as skipped_no_vapid and returns done — keeps the queue draining
- *  cleanly on dev envs without keys. */
+ *  cleanly on dev envs without keys.
+ *
+ *  privy_provision is opt-in via opts.privyDurableRetry. When false (the
+ *  default), the handler is not registered and scheduled_jobs rows of
+ *  job_type='privy_provision' accumulate pending — safe because the live
+ *  pg_notify listener is still the production consumer. */
 export function buildDefaultHandlers(opts: {
   webPushSender: WebPushSender | null;
+  privy?: PrivyWalletProvider | null;
+  privyDurableRetry?: boolean;
 }): Readonly<Record<string, JobHandler>> {
-  return Object.freeze({
+  const base: Record<string, JobHandler> = {
     ...defaultHandlers,
     push_deliver: buildPushDeliverHandler(opts.webPushSender),
-  });
+  };
+  if (opts.privyDurableRetry === true) {
+    base.privy_provision = buildPrivyProvisionHandler({ privy: opts.privy ?? null });
+  }
+  return Object.freeze(base);
 }
 
 export const __testing = { backoffMsFor, CLAIM_BATCH, STALE_LOCK_MS };
