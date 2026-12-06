@@ -1,0 +1,5 @@
+# Playwright storageState minted by global-setup.ts. Contains an
+# authenticated Supabase cookie for the local-only test user.
+# NEVER commit — even for a local Supabase, the cookie is a real
+# session token.
+.auth/
