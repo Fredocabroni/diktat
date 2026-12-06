@@ -34,6 +34,12 @@ export interface DropCardTopic {
   readonly sourceTitle: string | null;
   readonly summary: string | null;
   readonly primarySourceUrl: string | null;
+  /** Other allowlisted outlet URLs from the same GDELT cluster. Stamped
+   *  by drop-publish once the S3 outlet-balance invariant passes at
+   *  publish time. Rendered under the primary source pill so every
+   *  outlet backing the Drop appears, not just the first. May be an
+   *  empty array (primary/direct candidates, or legacy rows). */
+  readonly additionalSources?: ReadonlyArray<string>;
   readonly category: string | null;
   /** A4 (migration 20261012000000): neutral both-sides-or-single-sided
    *  explainer. null = either the row predates A4 OR generation failed;
@@ -128,6 +134,59 @@ const CATEGORY_LABELS: Record<string, string> = {
 interface ParsedSource {
   readonly href: string;
   readonly host: string;
+}
+
+/** Source pill row. The primary (news_topics.primary_source_url) renders
+ *  first; every allowlisted outlet from the same cluster that satisfied
+ *  the S3 invariant renders after it. Each pill uses `parsePrimaryUrl`'s
+ *  https-only guard (same safety posture as the lone primary pill used
+ *  before — defense in depth against a non-https entry sneaking into
+ *  additional_sources). Deduped by host so a feed that stamped the same
+ *  outlet in both primary and additional does not double-render. Returns
+ *  null when there's nothing safe to show (keeps the old `source ? …`
+ *  layout behavior intact for legacy rows). Capped at 5 pills to match
+ *  the /peek cap so a pathological `additional_sources` payload can't
+ *  blow the card width. */
+const MAX_SOURCE_PILLS = 5;
+function SourcePills({
+  primary,
+  additional,
+}: {
+  readonly primary: ParsedSource | null;
+  readonly additional: ReadonlyArray<string> | undefined;
+}): React.JSX.Element | null {
+  const seen = new Set<string>();
+  const pills: ParsedSource[] = [];
+  const push = (p: ParsedSource | null): void => {
+    if (p === null) return;
+    if (seen.has(p.host)) return;
+    seen.add(p.host);
+    pills.push(p);
+  };
+  push(primary);
+  if (additional) {
+    for (const url of additional) {
+      if (pills.length >= MAX_SOURCE_PILLS) break;
+      push(parsePrimaryUrl(url));
+    }
+  }
+  if (pills.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-2" data-component="DropCard.SourcePills">
+      {pills.map((p) => (
+        <a
+          key={p.host}
+          href={p.href}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="inline-flex w-fit items-center gap-2 rounded-full border border-brand-accent/40 bg-brand-accent/10 px-3 py-1.5 font-mono text-xs text-brand-accent"
+        >
+          <span aria-hidden>↗</span>
+          {p.host}
+        </a>
+      ))}
+    </div>
+  );
 }
 
 function parsePrimaryUrl(url: string | null): ParsedSource | null {
@@ -260,17 +319,7 @@ export function DropCard({
         </>
       )}
 
-      {source ? (
-        <a
-          href={source.href}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="inline-flex w-fit items-center gap-2 rounded-full border border-brand-accent/40 bg-brand-accent/10 px-3 py-1.5 font-mono text-xs text-brand-accent"
-        >
-          <span aria-hidden>↗</span>
-          {source.host}
-        </a>
-      ) : null}
+      <SourcePills primary={source} additional={topic.additionalSources} />
 
       {readOnly ? null : (
         <div role="group" aria-label="Stance" className="mt-1 grid grid-cols-3 gap-3">

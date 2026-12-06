@@ -102,6 +102,7 @@ interface DropTopic {
   readonly sourceTitle: string | null;
   readonly summary: string | null;
   readonly primarySourceUrl: string | null;
+  readonly additionalSources?: ReadonlyArray<string>;
   readonly category: string | null;
   readonly dropAt: string | null;
   readonly isBlockExhausted: boolean;

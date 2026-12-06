@@ -74,11 +74,20 @@ describe('DropCard — question-first debate payload surface', () => {
   });
 
   it('source pill renders host only (not raw URL), from parsePrimaryUrl', () => {
-    // Shared across both layouts — the primary_source_url pill below
-    // the article content. The host is parsed via new URL().host and
-    // stripped of the `www.` prefix.
-    expect(DROP_CARD).toMatch(/\{source\.host\}/);
+    // Shared across both layouts — primary + additional_sources pills
+    // below the article content. Hosts are parsed via new URL().host
+    // and stripped of the `www.` prefix.
+    expect(DROP_CARD).toMatch(/\{p\.host\}/);
     expect(DROP_CARD).toMatch(/u\.host\.replace\(\/\^www\\\.\/, ''\)/);
+  });
+
+  it('additional_sources render alongside the primary pill (one Drop shows every outlet)', () => {
+    // After the "only NPR" Netanyahu /peek Drop: every allowlisted outlet
+    // from the same GDELT cluster that passed the S3 invariant renders
+    // its own pill, deduped by host, capped at 5.
+    expect(DROP_CARD).toMatch(/<SourcePills /);
+    expect(DROP_CARD).toMatch(/additional=\{topic\.additionalSources\}/);
+    expect(DROP_CARD).toMatch(/MAX_SOURCE_PILLS\s*=\s*5/);
   });
 
   it('stance grid, lock-in, SplitBar, and WhySourcesDialog are unchanged by the question-first branch', () => {
