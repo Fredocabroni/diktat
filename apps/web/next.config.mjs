@@ -1,6 +1,16 @@
+import withBundleAnalyzer from '@next/bundle-analyzer';
 import withSerwistInit from '@serwist/next';
 
 const isProd = process.env.NODE_ENV === 'production';
+
+// Bundle analyzer, opt-in via ANALYZE=true. Writes both client and
+// server HTML treemaps to .next/analyze/ at build end. Run with
+// `pnpm --filter=@diktat/web analyze`. Keep OFF for CI builds so
+// GitHub Actions doesn't waste wall-clock drawing treemaps.
+const analyze = withBundleAnalyzer({
+  enabled: process.env.ANALYZE === 'true',
+  openAnalyzer: false,
+});
 
 // Service worker only registers in production builds. Dev builds skip it
 // so hot-reload and source maps behave.
@@ -120,4 +130,4 @@ const nextConfig = {
   },
 };
 
-export default withSerwist(nextConfig);
+export default analyze(withSerwist(nextConfig));
