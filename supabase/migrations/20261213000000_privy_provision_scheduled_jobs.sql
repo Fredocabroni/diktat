@@ -7,8 +7,14 @@
 --       workers process (the handler is not registered); when the flag
 --       flips true, the scheduler drains the backlog through the normal
 --       claim loop with retry + dead-letter.
--- Down: restore handle_new_user() body to the pg_notify-only path from
---       20260420090009 (reference comment).
+-- Down: restore handle_new_user() to the 20261001050000 body (the newest
+--       prior override — adds is_bot stamp, keeps pg_notify-only).
+--
+-- Base body: 20261001050000_users_is_bot_immutability.sql. This file
+-- mirrors it verbatim and adds the scheduled_jobs insert next to the
+-- pg_notify call. The is_bot column stamp on the public.users INSERT
+-- is preserved — a regression there breaks the data-minimization sweep
+-- bot-exclusion (data_minimization_sweep.test.sql M8).
 --
 -- Why both paths, not a cut-over: the existing pg_notify listener is the
 -- live production path. Keeping it behind the flag means the durable
@@ -28,8 +34,12 @@ as $$
 declare
   v_is_bot boolean := coalesce(new.raw_app_meta_data->>'is_bot', 'false') = 'true';
 begin
-  insert into public.users (id, handle)
-  values (new.id, 'citizen_' || substr(replace(new.id::text,'-',''), 1, 10))
+  insert into public.users (id, handle, is_bot)
+  values (
+    new.id,
+    'citizen_' || substr(replace(new.id::text,'-',''), 1, 10),
+    v_is_bot
+  )
   on conflict (id) do nothing;
 
   insert into public.streaks (user_id) values (new.id)
@@ -71,5 +81,5 @@ $$;
 commit;
 
 -- Down (reference, not auto-run):
---   -- restore handle_new_user() to the 20260420090009 body: drop the
---   -- scheduled_jobs insert, keep the pg_notify.
+--   -- restore handle_new_user() to 20261001050000's body: drop the
+--   -- scheduled_jobs insert, keep is_bot + pg_notify.
