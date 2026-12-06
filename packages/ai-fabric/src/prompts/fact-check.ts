@@ -80,20 +80,25 @@ export interface FactCheckFetchedSource {
  * Keeps the system prompt static (the contract) and the per-claim
  * detail in the user prompt.
  *
- * When `fetchedSource` is present, its readable text is included
- * verbatim so the model can evaluate the claim against the actual
- * article text rather than from memory — this is the grounding path
- * backing `retrieval_mode='fetched'`. The system prompt's primary-
- * source rules and verdict taxonomy are unchanged.
+ * When `fetchedSources` is non-empty, each entry's readable text is
+ * included verbatim so the model can evaluate the claim against the
+ * actual article text of every cited source, not from memory — this
+ * is the grounding path backing `retrieval_mode='fetched'`. The
+ * system prompt's primary-source rules and verdict taxonomy are
+ * unchanged.
+ *
+ * The caller passes `fetchedSource` (singular) OR `fetchedSources`
+ * (array); both are accepted and merged. Single is kept for the
+ * single-URL news_topic.primary_source_url callers that predate
+ * additional-source grounding.
  */
 export function buildFactCheckUserPrompt(input: {
   readonly claimText: string;
   readonly claimContext: string;
   readonly fetchedSource?: FactCheckFetchedSource;
+  readonly fetchedSources?: ReadonlyArray<FactCheckFetchedSource>;
 }): string {
   const ctx = input.claimContext.trim();
-  const fs = input.fetchedSource;
-
   const base =
     ctx.length === 0
       ? `Claim: ${input.claimText.trim()}`
@@ -101,17 +106,34 @@ export function buildFactCheckUserPrompt(input: {
 
   const closer = `Evaluate the claim against primary sources per the rules above. Return the structured verdict.`;
 
-  if (!fs) {
+  // Merge single + array forms and dedup on URL. Preserves order so
+  // the Drop's primary_source_url leads if the caller passed it.
+  const merged: FactCheckFetchedSource[] = [];
+  const seen = new Set<string>();
+  const push = (s: FactCheckFetchedSource | undefined): void => {
+    if (!s) return;
+    if (seen.has(s.url)) return;
+    seen.add(s.url);
+    merged.push(s);
+  };
+  push(input.fetchedSource);
+  for (const s of input.fetchedSources ?? []) push(s);
+
+  if (merged.length === 0) {
     return `${base}\n\n${closer}`;
   }
 
-  const desc = fs.description === null ? '' : `\n${fs.description.trim()}`;
   // The fetched block ends with an explicit reminder that the outlet
   // is not itself a primary source: the article TEXT is evidence of
   // what was reported; the model must still cite primary documents in
   // `sources` to reach a `supported` or `refuted` verdict. Reputable-
   // tier allowlist membership does NOT make the outlet truth-eligible.
-  const fetchedBlock = `FETCHED SOURCE (${fs.host} — ${fs.url}):\n${fs.title.trim()}${desc}\n\nUse the fetched source as the article under review; still require primary documents in \`sources\` to reach \`supported\` or \`refuted\`.`;
+  const formatOne = (s: FactCheckFetchedSource, idx: number): string => {
+    const desc = s.description === null ? '' : `\n${s.description.trim()}`;
+    const prefix = merged.length === 1 ? 'FETCHED SOURCE' : `FETCHED SOURCE [${idx + 1}]`;
+    return `${prefix} (${s.host} — ${s.url}):\n${s.title.trim()}${desc}`;
+  };
+  const fetchedBlock = `${merged.map(formatOne).join('\n\n')}\n\nUse the fetched source${merged.length === 1 ? '' : 's'} as the article text under review; still require primary documents in \`sources\` to reach \`supported\` or \`refuted\`.`;
 
   return `${base}\n\n${fetchedBlock}\n\n${closer}`;
 }

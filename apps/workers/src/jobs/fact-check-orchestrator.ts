@@ -69,7 +69,13 @@ interface ClaimRow {
 
 interface TopicSourceRow {
   readonly primary_source_url: string | null;
+  readonly additional_sources: unknown;
 }
+
+/** Hard cap on URLs we fetch per claim. Additional sources can grow;
+ *  five bounds the worst-case per-claim wall-clock + network + the
+ *  prompt token budget. Allowlist + size caps already bound each one. */
+const MAX_FETCHED_SOURCES_PER_CLAIM = 5;
 
 export interface FactCheckOrchestratorDeps {
   readonly invoke: typeof fabricInvokeType;
@@ -142,13 +148,15 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
   }
   const claim = claimRes.data;
 
-  // 2b. Fetch the cited source's readable text when the claim is anchored
-  //     to a news_topic. The fetcher is restricted to the news-outlets
-  //     allowlist (news-type only, apex-host, non-opinion path) — a .gov
-  //     primary_source_url or any non-allowlisted host falls through to
-  //     null here and the call proceeds without grounding (same posture
-  //     as before this PR).
-  const fetchedSource: FactCheckFetchedSource | null = await maybeFetchCitedSource(
+  // 2b. Fetch the cited sources' readable text when the claim is
+  //     anchored to a news_topic. Walks primary_source_url first, then
+  //     additional_sources (the S3 outlet-balance set) in order, up to
+  //     MAX_FETCHED_SOURCES_PER_CLAIM. Each URL is gated by the news-
+  //     outlets allowlist (news-type only, apex-host, non-opinion
+  //     path); non-allowlisted hosts (e.g. .gov primary docs) fall
+  //     through silently. retrieval_mode='fetched' when ≥1 URL
+  //     yielded body text.
+  const fetchedSources: ReadonlyArray<FactCheckFetchedSource> = await fetchAllCitedSources(
     deps,
     claim,
     fetchFn,
@@ -161,7 +169,7 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
     user: buildFactCheckUserPrompt({
       claimText: claim.claim_text,
       claimContext: claim.claim_context,
-      fetchedSource: fetchedSource ?? undefined,
+      fetchedSources,
     }),
     schema: FactCheckResultSchema,
     env: providerEnv,
@@ -169,12 +177,12 @@ export const factCheckOrchestratorHandler: JobHandler = async (row, deps) => {
     maxTokens: MAX_TOKENS,
   });
   const verdict = invokeResult.output as FactCheckResult;
-  // When we injected the cited source text into the prompt, the call
+  // When we injected ≥1 cited source's text into the prompt, the call
   // is source-grounded regardless of which provider ran it; stamp
   // 'fetched'. Otherwise fall through to the provider-derived mode
   // ('perplexity' for Sonar, 'none' for Sonnet-from-memory).
   const retrievalMode: RetrievalMode =
-    fetchedSource !== null ? 'fetched' : providerToRetrievalMode(invokeResult.provider);
+    fetchedSources.length > 0 ? 'fetched' : providerToRetrievalMode(invokeResult.provider);
 
   // 4. HEAD-check every returned source URL AND classify by host.
   //    source_quality is server-derived — never trust the model's
@@ -267,29 +275,35 @@ function providerToRetrievalMode(provider: Provider): 'none' | 'perplexity' {
 }
 
 /**
- * Resolve the claim's cited primary source URL and fetch its readable
- * text via the shared news-outlets fetcher. Returns null when:
+ * Resolve every cited source URL on the claim and fetch each one's
+ * readable text via the shared news-outlets fetcher. Walks
+ * `news_topics.primary_source_url` first, then `additional_sources`
+ * (S3 outlet-balance array) in order; caps at
+ * MAX_FETCHED_SOURCES_PER_CLAIM to bound per-claim wall-clock +
+ * prompt token budget. Returns an empty array when:
  *   - the claim's ref_type is not 'news_topic' (debate / manual refs
- *     do not carry a primary_source_url field),
- *   - the ref row is missing, has no URL, or the URL doesn't pass the
- *     fetcher's four allowlist gates (apex host, news-type, non-opinion
- *     path, https-only).
- * Fetch failures are swallowed; logged for operator visibility. The
- * caller treats null as "no grounding" and proceeds with the memory /
+ *     do not carry a source list),
+ *   - the ref row is missing, has no URLs, or none pass the fetcher's
+ *     four allowlist gates (apex host, news-type, non-opinion path,
+ *     https-only),
+ *   - every fetch yielded title-only output (no body text — og:title
+ *     alone is near-useless as evidence).
+ * Fetch failures are swallowed per URL and logged. The caller treats
+ * an empty array as "no grounding" and falls through to the memory /
  * perplexity path.
  */
-async function maybeFetchCitedSource(
+async function fetchAllCitedSources(
   deps: { supabase: unknown; logger: { info: (o: object) => void; warn: (o: object) => void } },
   claim: ClaimRow,
   fetchImpl: typeof globalThis.fetch,
-): Promise<FactCheckFetchedSource | null> {
+): Promise<ReadonlyArray<FactCheckFetchedSource>> {
   if (claim.ref_type !== 'news_topic' || claim.ref_id === null) {
-    return null;
+    return [];
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const topicRes = (await (deps.supabase as any)
     .from('news_topics')
-    .select('primary_source_url')
+    .select('primary_source_url, additional_sources')
     .eq('id', claim.ref_id)
     .maybeSingle()) as { data: TopicSourceRow | null; error: { message: string } | null };
   if (topicRes.error) {
@@ -298,27 +312,46 @@ async function maybeFetchCitedSource(
       claimId: claim.id,
       refId: claim.ref_id,
     });
-    return null;
+    return [];
   }
-  const url = topicRes.data?.primary_source_url ?? null;
-  if (url === null || url.length === 0) return null;
+  const primaryUrl = topicRes.data?.primary_source_url ?? null;
+  const additional = Array.isArray(topicRes.data?.additional_sources)
+    ? (topicRes.data!.additional_sources as unknown[]).filter(
+        (v): v is string => typeof v === 'string' && v.length > 0,
+      )
+    : [];
+  // Dedup while preserving order; primary leads.
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (u: string | null): void => {
+    if (u === null || u.length === 0 || seen.has(u)) return;
+    seen.add(u);
+    ordered.push(u);
+  };
+  push(primaryUrl);
+  for (const u of additional) push(u);
+  const capped = ordered.slice(0, MAX_FETCHED_SOURCES_PER_CLAIM);
 
-  const fetched = await fetchOgText(fetchImpl, url);
-  // Grounding requires real body/description text — an og:title alone
-  // is near-useless as evidence. Fall through so retrievalMode reflects
-  // the provider path ('none' / 'perplexity') instead of stamping
-  // 'fetched' on a title-only fetch.
-  const titleOnly =
-    fetched !== null && (fetched.description === null || fetched.description.trim().length === 0);
-  const grounded = fetched !== null && !titleOnly;
-  deps.logger.info({
-    event: 'fact_check.fetched_source',
-    claimId: claim.id,
-    url,
-    grounded,
-    titleOnly,
-  });
-  return grounded ? fetched : null;
+  const results: FactCheckFetchedSource[] = [];
+  for (const url of capped) {
+    const fetched = await fetchOgText(fetchImpl, url);
+    // Grounding requires real body/description text — an og:title alone
+    // is near-useless as evidence. Skip title-only hits so
+    // retrievalMode only stamps 'fetched' when at least one source
+    // carried body text.
+    const titleOnly =
+      fetched !== null && (fetched.description === null || fetched.description.trim().length === 0);
+    const grounded = fetched !== null && !titleOnly;
+    deps.logger.info({
+      event: 'fact_check.fetched_source',
+      claimId: claim.id,
+      url,
+      grounded,
+      titleOnly,
+    });
+    if (grounded) results.push(fetched);
+  }
+  return results;
 }
 
 function logHeadOutcome(
