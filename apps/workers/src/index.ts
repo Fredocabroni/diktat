@@ -240,7 +240,11 @@ async function main(): Promise<void> {
   // available at module-load time. See apps/workers/src/jobs/invariant-check.ts
   // and the sibling `[invariant] …` alert grep bindings in the alerter.
   const schedulerHandlers = Object.freeze({
-    ...buildDefaultHandlers({ webPushSender }),
+    ...buildDefaultHandlers({
+      webPushSender,
+      privy,
+      privyDurableRetry: env.PRIVY_DURABLE_RETRY,
+    }),
     invariant_check: buildInvariantCheckHandler({
       withPgClient: (fn) => withFreshPgClient(env.DATABASE_URL, fn),
       alerter,

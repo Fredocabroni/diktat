@@ -32,6 +32,16 @@ const envSchema = z
     PRIVY_APP_ID: z.string().default(''),
     PRIVY_APP_SECRET: z.string().default(''),
 
+    // Durable-retry path for privy provisioning. When true, the scheduler
+    // registers a privy_provision job handler so rows enqueued by the
+    // handle_new_user trigger drain with backoff + dead-letter + the
+    // existing 10 min stale-lock reaper (migration 20261213000000). The
+    // pg_notify listener still runs when PRIVY_ENABLED is on; both paths
+    // are idempotent against wallets.privy_user_id, so dual-firing a
+    // provision is a no-op after the first success. Defaults false so a
+    // flag flip (not a deploy) chooses when to cut over.
+    PRIVY_DURABLE_RETRY: boolFromString.default(false),
+
     // VAPID — Web Push signing. All three vars must be non-empty before the
     // push_deliver handler actually dispatches; otherwise it logs a skip and
     // marks the row done with delivery_status='skipped_no_vapid'. Lets a dev
