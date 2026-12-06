@@ -8,9 +8,10 @@
 // Coverage targets (file-per-flow in ./e2e/):
 //   - smoke-peek.spec.ts        — /peek renders one Drop without a session
 //   - a11y.spec.ts              — axe scan of every public (unauth'd) route
+//   - a11y-signed-in.spec.ts    — axe scan of /app, /take5, /settings
+//   - smoke-core-loop.spec.ts   — vote → split → reply → steelman → skip
 //   - smoke-login.spec.ts       — TODO: email OTP path, see ./e2e/README.md
 //   - smoke-onboarding.spec.ts  — TODO: tribe pick + Drop first-vote
-//   - smoke-comments.spec.ts    — TODO: create / like / delete own comment
 //   - smoke-skip-undo.spec.ts   — TODO: skip + undo opinion shift
 //   - smoke-delete-account.spec.ts — TODO: /settings → delete flow
 //
@@ -67,7 +68,14 @@ export default defineConfig({
       // Everything is scoped to local Supabase only — the service role
       // key never leaves this repo's dev env.
       name: 'smoke-authenticated',
-      testMatch: /smoke-(login|onboarding|comments|skip-undo|delete-account)\.spec\.ts/,
+      testMatch: /smoke-(login|onboarding|core-loop|skip-undo|delete-account)\.spec\.ts/,
+      use: { ...devices['Pixel 7'], storageState: STORAGE_STATE_PATH },
+    },
+    {
+      // Axe scan of authenticated routes. Same storageState + local-
+      // Supabase gate as smoke-authenticated.
+      name: 'a11y-authenticated',
+      testMatch: /a11y-signed-in\.spec\.ts/,
       use: { ...devices['Pixel 7'], storageState: STORAGE_STATE_PATH },
     },
   ],
