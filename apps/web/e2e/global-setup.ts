@@ -1,6 +1,7 @@
-// Playwright global-setup: log a test user in via the local Supabase admin
-// API and save the resulting browser storageState to e2e/.auth/, so each
-// authenticated spec starts with a real session already minted.
+// Playwright global-setup: mint a session for the test user via the
+// local Supabase admin API, write the resulting @supabase/ssr auth
+// cookies into a Playwright browser context, and save storageState.
+// Each authenticated spec starts with a real session already in place.
 //
 // # Hard invariant: LOCAL SUPABASE ONLY
 //
@@ -22,20 +23,23 @@
 //      `NEXT_PUBLIC_SUPABASE_URL=http://127.0.0.1:54321` on a prod box
 //      would otherwise still trigger setup — the four gates compound.
 //
-// No app-route surface, no handler, no tRPC procedure. The admin call
-// stays inside this file; its only output is a Playwright storageState
-// JSON on disk, which the `smoke-authenticated` project consumes.
-//
 // # Flow
 //
-//   1. Create a Supabase admin client pointed at the local project.
+//   1. Create a service_role admin client pointed at the local project.
 //   2. Idempotently create the test user (`admin.createUser` with
-//      `email_confirm: true`) — subsequent runs call createUser again
-//      and swallow the "User already registered" error.
-//   3. Generate a magic-link via `admin.generateLink({type:'magiclink'})`.
-//   4. Launch a headless browser, visit the action_link, wait for the
-//      callback redirect, then `context.storageState({ path })`.
-//   5. Close the browser.
+//      `email_confirm: true`).
+//   3. `admin.generateLink({type:'magiclink'})` → `hashed_token`.
+//   4. Build a @supabase/ssr server client whose cookie adapter writes
+//      into an in-memory jar, then call `verifyOtp({ token_hash, type:
+//      'magiclink' })`. @supabase/ssr owns the cookie-name + chunking
+//      shape the production app expects; we read whatever it set.
+//   5. Launch a headless browser, feed the jar to `context.addCookies`
+//      scoped to the PLAYWRIGHT_BASE_URL host, save storageState.
+//
+// We never navigate the browser through `/auth/callback`: that path
+// relies on PKCE state in client-held cookies that headless Chromium
+// drops across the admin-generated link's cross-host redirect. Writing
+// the ssr cookies directly removes that moving part.
 //
 // Spec files that need authentication declare
 // `use: { storageState: 'e2e/.auth/storageState.json' }` in their
@@ -46,6 +50,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { chromium, type FullConfig } from '@playwright/test';
+import { createServerClient } from '@supabase/ssr';
 import { createClient } from '@supabase/supabase-js';
 
 /** Where Playwright writes the authenticated storage state. Specs read
@@ -80,8 +85,10 @@ export function assertLocalSupabaseUrl(rawUrl: string): URL {
 
 interface SetupEnv {
   readonly supabaseUrl: string;
+  readonly supabaseAnonKey: string;
   readonly serviceRoleKey: string;
   readonly testEmail: string;
+  readonly baseUrl: string;
 }
 
 function readSetupEnv(): SetupEnv {
@@ -89,10 +96,15 @@ function readSetupEnv(): SetupEnv {
     throw new Error('global-setup refused: NODE_ENV=production');
   }
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const testEmail = process.env.PLAYWRIGHT_TEST_EMAIL;
+  const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? 'http://127.0.0.1:3000';
   if (!supabaseUrl || supabaseUrl.length === 0) {
     throw new Error('global-setup: NEXT_PUBLIC_SUPABASE_URL is required');
+  }
+  if (!supabaseAnonKey || supabaseAnonKey.length === 0) {
+    throw new Error('global-setup: NEXT_PUBLIC_SUPABASE_ANON_KEY is required');
   }
   if (!serviceRoleKey || serviceRoleKey.length === 0) {
     throw new Error('global-setup: SUPABASE_SERVICE_ROLE_KEY is required');
@@ -102,11 +114,22 @@ function readSetupEnv(): SetupEnv {
   }
   // Hard local check — the one that matters.
   assertLocalSupabaseUrl(supabaseUrl);
-  return { supabaseUrl, serviceRoleKey, testEmail };
+  // Base URL must also be local; writing a session cookie to any other
+  // host is a scope violation even if Supabase itself is local.
+  const baseHost = new URL(baseUrl).hostname;
+  if (!LOCAL_HOSTS.has(baseHost)) {
+    throw new NonLocalSupabaseError(baseHost);
+  }
+  return { supabaseUrl, supabaseAnonKey, serviceRoleKey, testEmail, baseUrl };
+}
+
+interface CookieRecord {
+  readonly value: string;
+  readonly options?: { readonly maxAge?: number; readonly path?: string };
 }
 
 export default async function globalSetup(_config: FullConfig): Promise<void> {
-  const { supabaseUrl, serviceRoleKey, testEmail } = readSetupEnv();
+  const { supabaseUrl, supabaseAnonKey, serviceRoleKey, testEmail, baseUrl } = readSetupEnv();
 
   const admin = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
@@ -122,29 +145,69 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     throw new Error(`global-setup: createUser failed: ${create.error.message}`);
   }
 
+  // generateLink gives us `hashed_token` — the server-side one-shot
+  // credential that verifyOtp consumes. No browser-visible OTP flow.
   const linked = await admin.auth.admin.generateLink({
     type: 'magiclink',
     email: testEmail,
   });
-  if (linked.error || !linked.data?.properties?.action_link) {
+  if (linked.error || !linked.data?.properties?.hashed_token) {
     throw new Error(
-      `global-setup: generateLink failed: ${linked.error?.message ?? 'no action_link'}`,
+      `global-setup: generateLink failed: ${linked.error?.message ?? 'no hashed_token'}`,
+    );
+  }
+
+  // In-memory cookie jar. @supabase/ssr owns the cookie-name +
+  // base64/chunking shape; we just plumb its setAll output through.
+  const jar = new Map<string, CookieRecord>();
+  const ssr = createServerClient(supabaseUrl, supabaseAnonKey, {
+    cookies: {
+      getAll: () => [...jar.entries()].map(([name, { value }]) => ({ name, value })),
+      setAll: (items) => {
+        for (const { name, value, options } of items) {
+          if (!value) {
+            jar.delete(name);
+          } else {
+            jar.set(name, { value, options });
+          }
+        }
+      },
+    },
+  });
+
+  const verified = await ssr.auth.verifyOtp({
+    type: 'magiclink',
+    token_hash: linked.data.properties.hashed_token,
+  });
+  if (verified.error || !verified.data.session) {
+    throw new Error(`global-setup: verifyOtp failed: ${verified.error?.message ?? 'no session'}`);
+  }
+
+  if (jar.size === 0) {
+    throw new Error(
+      'global-setup: verifyOtp succeeded but no cookies were written — ssr adapter contract changed?',
     );
   }
 
   await mkdir(dirname(STORAGE_STATE_PATH), { recursive: true });
 
+  const baseHost = new URL(baseUrl).hostname;
+  const playwrightCookies = [...jar.entries()].map(([name, { value, options }]) => ({
+    name,
+    value,
+    domain: baseHost,
+    path: options?.path ?? '/',
+    httpOnly: false,
+    secure: false,
+    sameSite: 'Lax' as const,
+    expires:
+      options?.maxAge && options.maxAge > 0 ? Math.floor(Date.now() / 1000) + options.maxAge : -1,
+  }));
+
   const browser = await chromium.launch();
   try {
     const context = await browser.newContext();
-    const page = await context.newPage();
-    await page.goto(linked.data.properties.action_link);
-    // Supabase's /auth/v1/verify redirects to our /auth/callback, which
-    // sets the session cookies then redirects to /onboard/* (new user)
-    // or / (returning). Either way the callback happens before paint.
-    await page.waitForURL((u) => !u.pathname.startsWith('/auth/'), {
-      timeout: 15_000,
-    });
+    await context.addCookies(playwrightCookies);
     await context.storageState({ path: STORAGE_STATE_PATH });
   } finally {
     await browser.close();

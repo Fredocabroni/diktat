@@ -8,6 +8,7 @@
 // Coverage targets (file-per-flow in ./e2e/):
 //   - smoke-peek.spec.ts        — /peek renders one Drop without a session
 //   - a11y.spec.ts              — axe scan of every public (unauth'd) route
+//   - smoke-session.spec.ts     — proves globalSetup storageState is a signed-in session
 //   - smoke-login.spec.ts       — TODO: email OTP path, see ./e2e/README.md
 //   - smoke-onboarding.spec.ts  — TODO: tribe pick + Drop first-vote
 //   - smoke-comments.spec.ts    — TODO: create / like / delete own comment
@@ -67,7 +68,7 @@ export default defineConfig({
       // Everything is scoped to local Supabase only — the service role
       // key never leaves this repo's dev env.
       name: 'smoke-authenticated',
-      testMatch: /smoke-(login|onboarding|comments|skip-undo|delete-account)\.spec\.ts/,
+      testMatch: /smoke-(session|login|onboarding|comments|skip-undo|delete-account)\.spec\.ts/,
       use: { ...devices['Pixel 7'], storageState: STORAGE_STATE_PATH },
     },
   ],
