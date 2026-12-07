@@ -125,7 +125,28 @@ function readSetupEnv(): SetupEnv {
 
 interface CookieRecord {
   readonly value: string;
-  readonly options?: { readonly maxAge?: number; readonly path?: string };
+  readonly options?: {
+    readonly maxAge?: number;
+    readonly path?: string;
+    readonly httpOnly?: boolean;
+    readonly secure?: boolean;
+    readonly sameSite?: 'Lax' | 'Strict' | 'None' | 'lax' | 'strict' | 'none' | boolean;
+  };
+}
+
+/** Normalize the `sameSite` the ssr adapter may emit (string, lowercase,
+ *  or boolean) to Playwright's TitleCase union. `@supabase/ssr` defaults
+ *  to `'lax'`. */
+function normalizeSameSite(
+  v: CookieRecord['options'] extends infer O
+    ? O extends { sameSite?: infer S }
+      ? S
+      : never
+    : never,
+): 'Lax' | 'Strict' | 'None' {
+  if (v === true || v === 'strict' || v === 'Strict') return 'Strict';
+  if (v === 'none' || v === 'None') return 'None';
+  return 'Lax';
 }
 
 export default async function globalSetup(_config: FullConfig): Promise<void> {
@@ -135,14 +156,23 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  // Idempotent create. On re-runs the "already registered" error is
-  // expected and benign; any other error is fatal.
+  // Idempotent create. On re-runs the user already exists; swallow by
+  // error code (`email_exists`, or legacy HTTP 422 from the admin API)
+  // rather than by message wording — supabase-js has shipped multiple
+  // phrasings over the years (`already registered`, `already been
+  // registered`, `A user with this email address has already been
+  // registered`) and matching on text turns version bumps into CI red.
   const create = await admin.auth.admin.createUser({
     email: testEmail,
     email_confirm: true,
   });
-  if (create.error && !/already (been )?registered/i.test(create.error.message)) {
-    throw new Error(`global-setup: createUser failed: ${create.error.message}`);
+  if (create.error) {
+    const err = create.error as { code?: string; status?: number; message: string };
+    const alreadyExists =
+      err.code === 'email_exists' || err.status === 422 || /already/i.test(err.message);
+    if (!alreadyExists) {
+      throw new Error(`global-setup: createUser failed: ${err.message}`);
+    }
   }
 
   // generateLink gives us `hashed_token` — the server-side one-shot
@@ -192,14 +222,19 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   await mkdir(dirname(STORAGE_STATE_PATH), { recursive: true });
 
   const baseHost = new URL(baseUrl).hostname;
+  // Flow options through from the ssr adapter so storageState mirrors
+  // the production cookie shape (@supabase/ssr sets httpOnly:true by
+  // default — overriding it would make the test browser diverge from
+  // prod in ways that are silent until a client-side `document.cookie`
+  // read drifts across environments).
   const playwrightCookies = [...jar.entries()].map(([name, { value, options }]) => ({
     name,
     value,
     domain: baseHost,
     path: options?.path ?? '/',
-    httpOnly: false,
-    secure: false,
-    sameSite: 'Lax' as const,
+    httpOnly: options?.httpOnly ?? true,
+    secure: options?.secure ?? false,
+    sameSite: normalizeSameSite(options?.sameSite),
     expires:
       options?.maxAge && options.maxAge > 0 ? Math.floor(Date.now() / 1000) + options.maxAge : -1,
   }));
