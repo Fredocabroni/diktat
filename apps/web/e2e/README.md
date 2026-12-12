@@ -17,14 +17,16 @@ pnpm --filter=@diktat/web exec playwright test
 
 ## Coverage map
 
-| Spec file                      | Scope                                      | Status  | Auth required   |
-| ------------------------------ | ------------------------------------------ | ------- | --------------- |
-| `smoke-peek.spec.ts`           | `/peek` renders one Drop without a session | SHIPPED | no              |
-| `smoke-login.spec.ts`          | email OTP sign-in flow                     | TODO    | yes (test user) |
-| `smoke-onboarding.spec.ts`     | `/onboard/*` tribe-pick + Drop first-vote  | TODO    | yes             |
-| `smoke-comments.spec.ts`       | create / like / delete own comment         | TODO    | yes             |
-| `smoke-skip-undo.spec.ts`      | skip + undo opinion shift                  | TODO    | yes             |
-| `smoke-delete-account.spec.ts` | `/settings` → delete flow                  | TODO    | yes             |
+| Spec file                      | Scope                                               | Status  | Auth required   |
+| ------------------------------ | --------------------------------------------------- | ------- | --------------- |
+| `smoke-peek.spec.ts`           | `/peek` renders one Drop without a session          | SHIPPED | no              |
+| `a11y.spec.ts`                 | axe scan of public routes (peek / login / not-elig) | SHIPPED | no              |
+| `smoke-core-loop.spec.ts`      | vote → split → reply → steelman → skip              | SHIPPED | yes (test user) |
+| `a11y-signed-in.spec.ts`       | axe scan of `/app`, `/take5`, `/settings`           | SHIPPED | yes             |
+| `smoke-login.spec.ts`          | email OTP sign-in flow                              | TODO    | yes (test user) |
+| `smoke-onboarding.spec.ts`     | `/onboard/*` tribe-pick + Drop first-vote           | TODO    | yes             |
+| `smoke-skip-undo.spec.ts`      | skip + undo opinion shift (cross-tab persistence)   | TODO    | yes             |
+| `smoke-delete-account.spec.ts` | `/settings` → delete flow                           | TODO    | yes             |
 
 ## Authenticated specs — how the session is minted
 
@@ -67,3 +69,18 @@ Once an authenticated storageState is available, each authenticated spec can imp
 ## CI wiring
 
 `.github/workflows/playwright-smoke.yml` runs the suite on PRs that touch `apps/web/**` or carry the `run-playwright` label. The authenticated project only runs when `NEXT_PUBLIC_SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` + `PLAYWRIGHT_TEST_EMAIL` are all set in the CI environment AND `NEXT_PUBLIC_SUPABASE_URL` points at a local Supabase.
+
+### `smoke-core-loop` + `a11y-authenticated` gating
+
+The two new auth'd projects (`smoke-authenticated` now matching `smoke-core-loop.spec.ts`, plus the new `a11y-authenticated` project) are **not yet wired into `playwright-smoke.yml`'s CI step list**. Policy: wire them in only after the spec has passed **three consecutive local runs** against a seeded local Supabase. To enable, add `--project=smoke-authenticated --project=a11y-authenticated` to the playwright command in `.github/workflows/playwright-smoke.yml`, step `Run unauthenticated smoke project` (and rename that step).
+
+## Seed fixture
+
+`fixtures/seed-core-loop.ts` (service-role, local-Supabase only) wipes any existing `is_drop=true` rows and inserts:
+
+- one question-first `news_topics` row (slug `e2e-core-loop-<ms>`, all four debate fields non-null, `drop_at` 60s in the past),
+- a second user B (`e2e+userb@diktat.test`) via `admin.createUser`,
+- one `opinion_shifts` row (user B, `after_position = -1`),
+- one top-level `comments` row (user B, stance `disagree`).
+
+The spec signs in as user A via the global-setup storageState, votes agree, then replies with the steelman toggle on. The RPC accepts cross-stance steelman replies on a top-level parent.
